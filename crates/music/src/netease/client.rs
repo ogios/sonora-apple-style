@@ -277,12 +277,14 @@ impl NetEaseClient {
             .send()
             .await
             .with_context(|| format!("cannot reach netease for {path}"))?;
+        let status_error = response.error_for_status_ref().err();
         let bytes = response
             .bytes()
             .await
             .with_context(|| format!("cannot read the netease answer to {path}"))?;
-        let answer =
-            decode(&bytes).with_context(|| format!("netease answered {path} with no json"))?;
+        let answer = decode(&bytes)
+            .map_err(|error| status_error.map_or(error, anyhow::Error::from))
+            .with_context(|| format!("cannot read the netease answer to {path}"))?;
         let code = answer.get("code").and_then(Value::as_i64).unwrap_or(200);
         if code == 200 {
             return Ok(answer);
@@ -353,7 +355,7 @@ impl NetEaseClient {
                     ("limit", json!(head.to_string())),
                     ("n", json!(head.to_string())),
                 ]),
-                Scheme::Linuxapi,
+                Scheme::Weapi,
             )
             .await
             .with_context(|| format!("cannot load the netease playlist {playlist_id}"))?;

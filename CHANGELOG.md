@@ -131,6 +131,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Open NetEase Cloud Music playlists when the Linux client gateway is unavailable.
+
 - Play an artist's full catalogue from their page's play or shuffle button. NetEase loads all
   pages of their songs; choosing a top song queues the popular list separately.
 
