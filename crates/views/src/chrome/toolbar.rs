@@ -1,15 +1,21 @@
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable as _, Pixels, Render, SharedString,
-    Window, div, px,
+    Window, div, px, rems,
 };
-use ui::Button;
-use ui::{Dismiss, Input};
+use input::FILTER_CONTEXT;
+use ui::{Activate, Dismiss, Input, Listing, PageDown, PageUp, SelectNext, SelectPrevious};
+use ui::{Button, Slots};
 
 const WIDEST: Pixels = px(280.);
+/// The room between two tools, in rems.
+const GAP: f32 = 0.25;
+/// The key of the search field's slot, which opens and closes like a tool.
+const FIELD: &str = "search-field";
 
 type Apply = Box<dyn Fn(&str, &mut App)>;
-type Tools = Box<dyn Fn(&App) -> Vec<AnyElement>>;
+type Tools = Box<dyn Fn(&App) -> Vec<Tool>>;
 
 pub(crate) trait Searchable: 'static {
     fn search(&mut self, query: &str, cx: &mut Context<Self>)
@@ -27,7 +33,32 @@ pub(crate) trait Searchable: 'static {
 pub(crate) trait Tooled: 'static {
     fn toolbar(&self) -> Entity<Toolbar>;
 
-    fn tools(&self, cx: &App) -> Vec<AnyElement>;
+    fn tools(&self, cx: &App) -> Vec<Tool>;
+}
+
+/// One control of a page's toolbar, under a key that stays the same across frames. A page
+/// hands over every tool it may show, hidden ones included, so one that goes away can still
+/// be drawn while it fades and folds up.
+pub(crate) struct Tool {
+    key: &'static str,
+    element: AnyElement,
+    shown: bool,
+}
+
+impl Tool {
+    pub(crate) fn new(key: &'static str, element: impl IntoElement) -> Self {
+        Self {
+            key,
+            element: element.into_any_element(),
+            shown: true,
+        }
+    }
+
+    /// Whether the tool belongs in the toolbar now. A hidden one folds away and stops drawing.
+    pub(crate) fn shown(mut self, shown: bool) -> Self {
+        self.shown = shown;
+        self
+    }
 }
 
 pub(crate) struct Toolbar {
@@ -37,6 +68,8 @@ pub(crate) struct Toolbar {
     open: bool,
     /// Where focus was before the field took it, handed back when the field closes.
     restore: Option<FocusHandle>,
+    /// The places of the tools and the search field, which grow and fold as they come and go.
+    slots: Slots,
 }
 
 impl Toolbar {
@@ -62,6 +95,7 @@ impl Toolbar {
             tools: None,
             open: false,
             restore: None,
+            slots: Slots::new(rems(GAP)),
         }
     }
 
@@ -107,7 +141,19 @@ impl Toolbar {
                 .unwrap_or_default()
         }));
 
-        cx.observe(view, |_, _, cx| cx.notify()).detach();
+        cx.observe(view, |_, _, cx| {
+            if !ui::scrolling(cx) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows the tools straight where they belong on the next frame, for a page that comes
+    /// back into view, so tools it gained or lost while away do not slide.
+    pub fn rest(&mut self, cx: &mut Context<Self>) {
+        self.slots.rest();
         cx.notify();
     }
 
@@ -141,7 +187,7 @@ impl Toolbar {
         if self.input.read(cx).focus_handle(cx).is_focused(window) {
             match restore {
                 Some(focus) => window.focus(&focus, cx),
-                None => window.blur(cx),
+                None => ui::FocusFallback::release(window, cx),
             }
         }
         cx.notify();
@@ -149,46 +195,71 @@ impl Toolbar {
 }
 
 impl Render for Toolbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tools = match self.tools.as_ref() {
             Some(tools) => tools(cx),
             None => Vec::new(),
         };
-        // Under Liquid Glass each tool is a small circle of glass inside the content sheet's
-        // top edge, as Apple Music's are.
-        let liquid = ui::liquid(cx);
-        let circle = move |tool: AnyElement, cx: &App| {
-            div()
-                .flex_none()
-                .when(liquid, |this| ui::liquid_control(this.rounded_full(), cx))
-                .child(tool)
-        };
         let tools = tools
             .into_iter()
-            .map(|tool| circle(tool, cx))
+            .filter_map(|tool| {
+                self.slots
+                    .slot(tool.key, tool.shown, tool.element, window, cx)
+            })
             .collect::<Vec<_>>();
+        let field = self.apply.is_some().then(|| {
+            let field = div()
+                .flex()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .child(self.input.clone())
+                // A closing field takes no click, which would hand it focus as it goes.
+                .when(!self.open, |this| {
+                    this.child(div().absolute().inset_0().occlude())
+                });
+            self.slots
+                .sized(FIELD, self.open, WIDEST, field, window, cx)
+        });
+        self.slots.settle();
 
         div()
+            .id("toolbar")
+            .role(Role::Toolbar)
+            .when(self.apply.is_some(), |this| {
+                this.aria_label(i18n::lookup("common-search", None))
+            })
             .flex()
-            .flex_1()
             .min_w_0()
             .items_center()
             .justify_end()
-            .gap_1()
+            .gap(rems(GAP))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.close(window, cx)))
+            // The field answers the keys it has no use for by walking the page's list, and
+            // keeps them from reaching the page, which would take the focus off the query.
+            .when(self.open, |this| {
+                this.key_context(FILTER_CONTEXT)
+                    .on_action(|_: &SelectNext, window, cx| {
+                        walk(window, cx, |list, window, cx| list.select_next(window, cx));
+                    })
+                    .on_action(|_: &SelectPrevious, window, cx| {
+                        walk(window, cx, |list, window, cx| {
+                            list.select_previous(window, cx)
+                        });
+                    })
+                    .on_action(|_: &PageDown, window, cx| {
+                        walk(window, cx, |list, window, cx| list.page_down(window, cx));
+                    })
+                    .on_action(|_: &PageUp, window, cx| {
+                        walk(window, cx, |list, window, cx| list.page_up(window, cx));
+                    })
+                    .on_action(|_: &Activate, window, cx| {
+                        walk(window, cx, |list, _, cx| list.activate(cx));
+                    })
+            })
             .children(tools)
             .when(self.apply.is_some(), |this| {
-                this.when(self.open, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(WIDEST)
-                            .child(self.input.clone()),
-                    )
-                })
-                .child(circle(
+                this.children(field.flatten()).child(
                     Button::new("search-toggle")
                         .icon(match self.open {
                             true => "icons/x.svg",
@@ -200,10 +271,20 @@ impl Render for Toolbar {
                         })
                         .small()
                         .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
-                        .into_any_element(),
-                    cx,
-                ))
+                        .aria_expanded(self.open)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
+                )
             })
     }
+}
+
+/// Hands a key the filter field has no use for to the list the page shows, and stops it there,
+/// since the page would answer the same key by taking the focus for its rows.
+fn walk(window: &mut Window, cx: &mut App, step: impl FnOnce(&dyn Listing, &mut Window, &mut App)) {
+    let Some(list) = ui::shown_listing(cx) else {
+        return;
+    };
+
+    step(list.as_ref(), window, cx);
+    cx.stop_propagation();
 }

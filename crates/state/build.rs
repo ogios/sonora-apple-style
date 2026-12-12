@@ -15,13 +15,9 @@ fn main() {
             file: item.file,
         }));
     }
-    let legacy = embed::folder(root.join("themes/legacy"), KIND);
-
     let source = format!(
-        "pub(super) static BUNDLED: &[(&str, &[u8])] = {};\n\n\
-         pub(super) static LEGACY: &[(&str, &[u8])] = {};\n",
+        "pub(super) static BUNDLED: &[(&str, &[u8])] = {};\n",
         embed::embedded(&bundled, |item| item.name.clone()),
-        embed::embedded(&legacy, |item| item.name.clone()),
     );
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets the output")).join("themes.rs");
@@ -29,13 +25,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
-/// The workspace root, taken from the crate's own manifest directory without touching the
-/// filesystem, since `canonicalize` fails on a shared drive inside a Windows VM.
+/// The workspace root, reached through the crate's own manifest directory without touching the
+/// filesystem, since `canonicalize` fails on a shared drive inside a Windows VM. Keeping the
+/// manifest directory in the path lets cargo record every file this script reads relative to the
+/// crate, so a target directory copied to another checkout stays fresh.
 fn workspace() -> PathBuf {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo names the crate"));
-    manifest
-        .ancestors()
-        .nth(2)
-        .expect("the crate lives two levels under the workspace")
-        .to_path_buf()
+    manifest.join("..").join("..")
 }

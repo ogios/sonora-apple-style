@@ -1,152 +1,181 @@
-use std::time::Duration;
-
+use gpui::accesskit::Toggled;
 use gpui::prelude::*;
-use gpui::{App, Entity, SharedString, div};
+use gpui::{App, Entity, SharedString, Window, div};
 use i18n::t;
-use state::{Playback, Repeat, Sonora, Steered};
-use ui::{ActiveTheme as _, Button, Text};
+use state::{Held, ListenMode, Playback, Repeat, Sonora};
+use ui::{ActiveTheme as _, Button, Side};
 
 use crate::shared::ambient;
 
-pub(crate) const NOTCH: f32 = 0.05;
-const STEP: f32 = 0.004;
-/// The roomy transport under Liquid Glass: how much taller than a standard control each button
-/// stands, how much larger the play button is again, and how large their glyphs are against
-/// the body text.
-const ROOMY_GROW: f32 = 1.15;
-const ROOMY_PLAY: f32 = 1.3;
-const ROOMY_GLYPH: f32 = 1.45;
-const ROOMY_PLAY_GLYPH: f32 = 1.85;
-/// How much larger again the roomy transport stands in the Liquid Glass fullscreen player.
-const FULLSCREEN_GROW: f32 = 1.3;
-
-/// The other device playback is on, which the player shows instead of this app's own.
-pub(crate) fn steered(cx: &App) -> Option<Steered> {
-    Sonora::global(cx).devices.read(cx).steered()
+/// The heart that shows whether `track` is saved. A click toggles the track shown at click time.
+#[derive(IntoElement)]
+pub(crate) struct LikeButton {
+    /// Whether the track has an id the library could hold.
+    known: bool,
+    saved: bool,
+    /// Whether the track is a radio station, which is kept on the Radio page and never in a
+    /// library.
+    station: bool,
+    playback: Entity<Playback>,
+    frosted: bool,
 }
 
-/// How far through `total` `elapsed` is, from 0 to 1.
-pub(crate) fn fraction(elapsed: Duration, total: Duration) -> f32 {
-    match total.is_zero() {
-        true => 0.,
-        false => (elapsed.as_secs_f32() / total.as_secs_f32()).clamp(0., 1.),
+/// The shuffle, previous, play, next and repeat buttons of a player. `big` is only true in
+/// fullscreen, where these buttons float over the ambient background and so blur their hover
+/// fills. Without that background, and on the flat player bar, the blur would show nothing.
+#[derive(IntoElement)]
+pub(crate) struct Transport {
+    playback: Entity<Playback>,
+    big: bool,
+}
+
+impl LikeButton {
+    pub(crate) fn new(track: Option<&music::Track>, playback: &Entity<Playback>, cx: &App) -> Self {
+        let id = track.and_then(|track| track.id.as_ref());
+        let library = Sonora::global(cx).library.read(cx);
+        Self {
+            known: id.is_some(),
+            saved: id.is_some_and(|id| library.saved(id)),
+            station: ListenMode::of(track).live(),
+            playback: playback.clone(),
+            frosted: false,
+        }
+    }
+
+    /// Blurs the hover fill, for a heart floating over the ambient background.
+    pub(crate) fn frosted(mut self, frosted: bool) -> Self {
+        self.frosted = frosted;
+        self
     }
 }
 
-pub(crate) fn volume_icon(level: f32) -> &'static str {
-    match level {
-        level if level <= 0.0001 => "icons/volume-x.svg",
-        level if level < 0.25 => "icons/volume.svg",
-        level if level < 0.5 => "icons/volume-1.svg",
-        _ => "icons/volume-2.svg",
+impl RenderOnce for LikeButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = *cx.theme();
+        let library = Sonora::global(cx).library.clone();
+        let playback = self.playback;
+        let saved = self.saved;
+        // a station's heart keeps its room so the controls beside it stay where they are
+        let station = self.station;
+
+        Button::new("toggle-liked-track")
+            .ghost()
+            .backgroundless()
+            .small()
+            .icon(match saved {
+                true => "icons/heart-filled.svg",
+                false => "icons/heart.svg",
+            })
+            .tooltip_above(match saved {
+                true => "menu-remove-from-library",
+                false => "menu-add-to-library",
+            })
+            .tint(match saved {
+                true => theme.primary,
+                false => theme.muted_foreground,
+            })
+            .when(self.frosted, Button::frosted)
+            .disabled(!self.known || station)
+            .when(station, |button| button.invisible())
+            .on_click(move |_, _, cx| {
+                // `track` always returns the local track, which is not the currently played track
+                // if remote playback has taken over. Use `shown_track` instead.
+                if let Some(track) = playback.read(cx).shown_track(cx) {
+                    library.update(cx, |library, cx| library.toggle(track, cx));
+                }
+            })
     }
 }
 
-pub(crate) fn percent(fraction: f32) -> SharedString {
-    t!("player-percent", value = (fraction * 100.).round())
-}
-
-/// The heart that saves or drops `track`. A click toggles the track `playback` holds by then,
-/// which is the one shown, so callers only lend the track to read its state.
-pub(crate) fn like(track: Option<&music::Track>, playback: &Entity<Playback>, cx: &App) -> Button {
-    let theme = *cx.theme();
-    let library = Sonora::global(cx).library.clone();
-    let playback = playback.clone();
-    let id = track.and_then(|track| track.id.as_deref());
-    let saved = id.is_some_and(|id| library.read(cx).saved(id));
-
-    Button::new("toggle-liked-track")
-        .ghost()
-        .backgroundless()
-        .small()
-        .icon(match saved {
-            true => "icons/heart-filled.svg",
-            false => "icons/heart.svg",
-        })
-        .tooltip_above(match saved {
-            true => "menu-remove-from-library",
-            false => "menu-add-to-library",
-        })
-        .tint(match saved {
-            true => theme.primary,
-            false => theme.muted_foreground,
-        })
-        .disabled(id.is_none())
-        .on_click(move |_, _, cx| {
-            if let Some(track) = playback.read(cx).track().cloned() {
-                library.update(cx, |library, cx| library.toggle(track, cx));
-            }
-        })
-}
-
-/// `big` is only true in fullscreen, where these buttons float over the ambient
-/// background and so blur their hover fills. Without that background, and on
-/// the flat player bar, the blur would show nothing.
-pub(crate) fn transport(playback: &Entity<Playback>, big: bool, cx: &App) -> impl IntoElement {
-    let frosted = big && ambient::shown(cx);
-    if big && ui::liquid(cx) {
-        return roomy(playback, frosted, FULLSCREEN_GROW, cx).into_any_element();
+impl Transport {
+    pub(crate) fn new(playback: &Entity<Playback>) -> Self {
+        Self {
+            playback: playback.clone(),
+            big: false,
+        }
     }
 
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(shuffle(playback, frosted, cx))
-        .child(previous(playback, frosted, cx))
-        .child(toggle(playback, big, frosted, cx))
-        .child(next(playback, frosted, cx))
-        .child(repeat(playback, frosted, cx))
-        .into_any_element()
+    pub(crate) fn big(mut self, big: bool) -> Self {
+        self.big = big;
+        self
+    }
 }
 
-/// The transport the Liquid Glass player bar carries: the same five buttons, round and large
-/// enough to hit without aiming, the play button the largest of them, as Cider's are.
-pub(crate) fn roomy_transport(playback: &Entity<Playback>, cx: &App) -> impl IntoElement {
-    roomy(playback, false, 1., cx)
+/// Why the transport is off while a Session waits for a song that cannot play here, and whether
+/// moving to another song waits too. Only the listener hosting the Session can move it off such
+/// a song, so for everyone else the whole transport holds.
+struct Waiting {
+    said: SharedString,
+    moving_on: bool,
 }
 
-/// The roomy transport, `grow` times its player-bar size. Over the fullscreen ambient field,
-/// when `frosted`, its buttons are bare glyphs that only glow under the pointer, since the
-/// glass bar they sit on is already the material.
-fn roomy(playback: &Entity<Playback>, frosted: bool, grow: f32, cx: &App) -> gpui::Div {
-    let theme = *cx.theme();
-    let side = theme.metrics.control * ROOMY_GROW * grow;
-    let glyph = theme.text(Text::Body) * ROOMY_GLYPH * grow;
-    let bare = |button: Button| button.when(frosted, Button::bare);
-    let sized = |button: Button| bare(button).size(side).px_0().glyph(glyph);
+impl RenderOnce for Transport {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (playback, big) = (&self.playback, self.big);
+        let frosted = big && ambient::shown(cx);
+        let waiting = waiting(cx);
 
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(sized(shuffle(playback, frosted, cx)))
-        .child(sized(previous(playback, frosted, cx)))
-        .child(
-            bare(toggle(playback, false, frosted, cx))
-                .size(side * ROOMY_PLAY)
-                .px_0()
-                .glyph(theme.text(Text::Body) * ROOMY_PLAY_GLYPH * grow),
-        )
-        .child(sized(next(playback, frosted, cx)))
-        .child(sized(repeat(playback, frosted, cx)))
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(shuffle(playback, frosted, cx))
+            .child(previous(playback, frosted, waiting.as_ref(), cx))
+            .child(toggle(playback, big, frosted, waiting.as_ref(), cx))
+            .child(next(playback, frosted, waiting.as_ref(), cx))
+            .child(repeat(playback, frosted, cx))
+    }
 }
 
-pub(crate) fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: &App) -> Button {
+/// What the Session is waiting for, when playback here is held for a song it plays and this
+/// service does not have.
+fn waiting(cx: &App) -> Option<Waiting> {
+    let listening = Sonora::global(cx).listening.read(cx);
+    let (song, held) = listening.held()?;
+    let name = song.as_ref();
+    Some(Waiting {
+        said: match held {
+            Held::Looking => t!("player-session-looking", name = name),
+            Held::MovingOn => t!("player-session-held", name = name),
+        },
+        moving_on: listening.held_from_moving_on(),
+    })
+}
+
+/// Turns a button off with what the Session waits for on hover, when `holds` says this one
+/// waits too.
+fn waited(button: Button, waiting: Option<&Waiting>, holds: bool) -> Button {
+    match waiting.filter(|_| holds) {
+        Some(waiting) => button.disabled(true).reason(waiting.said.clone()),
+        None => button,
+    }
+}
+
+fn toggle(
+    playback: &Entity<Playback>,
+    big: bool,
+    frosted: bool,
+    waiting: Option<&Waiting>,
+    cx: &App,
+) -> Button {
     let held = playback.read(cx);
-    let steered = steered(cx);
+    let steered = Sonora::global(cx).devices.read(cx).steered();
     let playing = steered
         .as_ref()
-        .map_or_else(|| held.wants_playing(), |steered| steered.playing);
-    let idle = held.track().is_none() && steered.is_none();
+        .map_or_else(|| held.wants_playing(), |remote| remote.state.playing);
+    let idle = held.track().is_none() && steered.is_none() && !held.can_restart_queue(cx);
+    // A station stops rather than pauses, since there is nothing to come back to
+    let live = held.shown_listen_mode(cx).live();
     let playback = playback.clone();
 
-    let (id, icon, tooltip) = match playing {
-        true => ("play-pause", "icons/pause.svg", "play-pause"),
-        false => ("play-pause", "icons/play.svg", "play-resume"),
+    let (icon, tooltip) = match (playing, live) {
+        (true, true) => ("icons/stop.svg", "play-stop"),
+        (true, false) => ("icons/pause.svg", "play-pause"),
+        (false, _) => ("icons/play.svg", "play-resume"),
     };
 
-    Button::new(id)
+    // One id for both states, so the button keeps its press and swaps one icon for the other.
+    let button = Button::new("play-pause")
         .ghost()
         .when(frosted, Button::frosted)
         .when(!big, Button::small)
@@ -155,12 +184,16 @@ pub(crate) fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: 
         .disabled(idle)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.toggle_play(cx));
-        })
+        });
+    // play and pause are held for every member, the host included: the Session stays on the
+    // song, and nothing here would be heard by anyone else
+    waited(button, waiting, true)
 }
 
 fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let theme = *cx.theme();
     let on = playback.read(cx).shown_shuffle(cx);
+    let live = playback.read(cx).shown_listen_mode(cx).live();
     let playback = playback.clone();
 
     Button::new("shuffle")
@@ -169,11 +202,13 @@ fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
         .small()
         .icon("icons/shuffle.svg")
         .indicator(on)
+        .aria_toggled(Toggled::from(on))
         .tooltip_above("player-shuffle")
         .tint(match on {
             true => theme.primary,
             false => theme.muted_foreground,
         })
+        .disabled(live)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.toggle_shuffle(cx));
         })
@@ -182,6 +217,7 @@ fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
 fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let theme = *cx.theme();
     let repeat = playback.read(cx).shown_repeat(cx);
+    let live = playback.read(cx).shown_listen_mode(cx).live();
     let playback = playback.clone();
 
     Button::new("repeat")
@@ -192,6 +228,7 @@ fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
             Repeat::One => "icons/repeat-one.svg",
             _ => "icons/repeat.svg",
         })
+        .blending()
         .indicator(repeat != Repeat::Off)
         .tooltip_above(match repeat {
             Repeat::Off => "player-repeat",
@@ -202,46 +239,63 @@ fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
             Repeat::Off => theme.muted_foreground,
             _ => theme.primary,
         })
+        .disabled(live)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.cycle_repeat(cx));
         })
 }
 
-fn previous(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
-    let enabled = steered(cx).is_some() || playback.read(cx).has_previous(cx);
+fn previous(
+    playback: &Entity<Playback>,
+    frosted: bool,
+    waiting: Option<&Waiting>,
+    cx: &App,
+) -> Button {
+    let queue = playback.read(cx).shown_queue(cx);
+    let sections = &queue.sections;
+    // a lone station has nowhere to go back to, since going back never restarts one
+    let live = playback.read(cx).shown_listen_mode(cx).live();
+    let enabled = match live {
+        true => sections.past > 0 || sections.upcoming > 0,
+        false => !queue.editable() || sections.current || sections.past > 0,
+    };
     let playback = playback.clone();
 
-    Button::new("previous")
+    let button = Button::new("previous")
         .ghost()
         .when(frosted, Button::frosted)
         .small()
         .icon("icons/skip-back.svg")
-        .tooltip_above("player-previous")
+        .belt(Side::Left)
+        .tooltip_above(match live {
+            true => "player-previous-station",
+            false => "player-previous",
+        })
         .disabled(!enabled)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.previous(cx));
-        })
+        });
+    waited(button, waiting, waiting.is_some_and(|held| held.moving_on))
 }
 
-fn next(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
-    let enabled = steered(cx).is_some() || playback.read(cx).has_next(cx);
+fn next(playback: &Entity<Playback>, frosted: bool, waiting: Option<&Waiting>, cx: &App) -> Button {
+    let enabled = playback.read(cx).can_next(cx);
+    let live = playback.read(cx).shown_listen_mode(cx).live();
     let playback = playback.clone();
 
-    Button::new("next")
+    let button = Button::new("next")
         .ghost()
         .when(frosted, Button::frosted)
         .small()
         .icon("icons/skip-forward.svg")
-        .tooltip_above("player-next")
+        .belt(Side::Right)
+        .tooltip_above(match live {
+            true => "player-next-station",
+            false => "player-next",
+        })
         .disabled(!enabled)
         .on_click(move |_, _, cx| {
             playback.update(cx, |playback, cx| playback.next(cx));
-        })
-}
-
-pub(crate) fn moved(before: Option<f32>, after: Option<f32>) -> bool {
-    match (before, after) {
-        (Some(before), Some(after)) => (before - after).abs() > STEP,
-        (before, after) => before.is_some() != after.is_some(),
-    }
+        });
+    waited(button, waiting, waiting.is_some_and(|held| held.moving_on))
 }

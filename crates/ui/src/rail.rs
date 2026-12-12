@@ -1,13 +1,15 @@
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Pixels, ScrollHandle,
-    ScrollWheelEvent, SharedString, StyleRefinement, Window, div, point, px, relative, svg,
+    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Pixels, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, StyleRefinement, Window, div, point, px, relative, svg,
 };
 
 use std::time::Duration;
 
+use i18n::t;
+
 use crate::glide::Glide;
-use crate::motion::{ease_out_cubic, paced};
+use crate::motion::{Glowing as _, ease_out_cubic, paced};
 use crate::theme::ActiveTheme as _;
 
 /// How far the items fade out towards a side of the rail, and how far the rail reaches past
@@ -26,6 +28,13 @@ const EDGE: Pixels = px(0.5);
 /// The height a wheel line is measured at, only to tell which way the wheel turned.
 const LINE: Pixels = px(1.);
 
+/// The scroll handle and glide of a sideways rail, kept between frames in keyed window state.
+#[derive(Clone)]
+pub struct RailScroll {
+    scroll: ScrollHandle,
+    glide: Glide,
+}
+
 /// A row of items that scrolls sideways, with a touchpad, Shift and the wheel, or the round
 /// arrow over either end. It reaches past its column by the width of its fade on both sides and
 /// pads its items back in by as much, so at rest the fades lie over empty room and an item dims
@@ -39,12 +48,63 @@ pub struct Rail {
     arrows_at: Option<Pixels>,
 }
 
-/// What a rail keeps between frames: where it is scrolled to, the glide that eases the wheel and
-/// the arrows, and which arrows have been needed so far.
-struct RailState {
-    scroll: ScrollHandle,
-    glide: Glide,
-    seen: [bool; 2],
+impl RailScroll {
+    /// Fetches or creates the scroll state for `key`, watches the current view for glide frames
+    /// and syncs the glide with the handle.
+    pub fn open(key: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Self {
+        let view = window.current_view();
+        let state = window.use_keyed_state(key, cx, |_, _| {
+            let mut glide = Glide::default();
+            glide.watch(view);
+            Self {
+                scroll: ScrollHandle::new(),
+                glide,
+            }
+        });
+        let rail = state.read(cx).clone();
+        rail.glide.sync(&rail.scroll);
+        rail
+    }
+
+    pub fn handle(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
+    /// Where the rail is heading along the horizontal axis, or where it rests when not gliding.
+    pub fn goal(&self) -> Pixels {
+        self.glide.goal(&self.scroll).x
+    }
+
+    /// Glides the rail sideways by `step`, toward the trailing end when `forward` is true.
+    pub fn slide(&self, forward: bool, step: Pixels, window: &mut Window) {
+        let at = self.glide.goal(&self.scroll);
+        let next = match forward {
+            true => at.x - step,
+            false => at.x + step,
+        };
+        self.glide.aim(&self.scroll, point(next, at.y), window);
+    }
+
+    /// Configures `base` as a sideways scroller tracked by this rail, with side fades of `fade`
+    /// and smooth wheel gliding that yields to touchpads and holds page-turn swipes.
+    pub fn surface(&self, base: Div, id: impl Into<ElementId>, fade: Pixels) -> Stateful<Div> {
+        let (scroll, glide) = (self.scroll.clone(), self.glide.clone());
+        base.id(id)
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.scroll)
+            .fade_sides(fade, fade)
+            .on_scroll(move |event: &ScrollEvent, window, cx| {
+                crate::Swipe::hold(event, &scroll, cx);
+                if event.delta.pixel_delta(LINE).x == Pixels::ZERO {
+                    return;
+                }
+                match event.delta.precise() {
+                    true => glide.jump(&scroll, scroll.offset()),
+                    false => glide.nudge(&scroll, window),
+                }
+            })
+    }
 }
 
 impl Rail {
@@ -88,63 +148,34 @@ impl RenderOnce for Rail {
             arrows_at,
         } = self;
 
-        let view = window.current_view();
-        let state = window.use_keyed_state((id.clone(), "rail"), cx, |_, _| {
-            let mut glide = Glide::default();
-            glide.watch(view);
-            RailState {
-                scroll: ScrollHandle::new(),
-                glide,
-                seen: [false; 2],
-            }
-        });
-        let (scroll, glide) = {
-            let state = state.read(cx);
-            (state.scroll.clone(), state.glide.clone())
-        };
-        glide.sync(&scroll);
+        let rail = RailScroll::open((id.clone(), "rail"), window, cx);
+        let scroll = rail.handle();
 
         // Before the rail is first laid out its width is unknown, so neither arrow is wanted
-        // yet and the next frame asks again.
+        // yet. Its layout asks for one more frame once it has a width, which a rail in a column
+        // that is collapsed or hidden never gets, so there it asks for no frames at all.
         let measured = scroll.bounds().size.width > Pixels::ZERO;
-        if !measured {
-            window.request_animation_frame();
-        }
         let hidden = -scroll.offset().x;
         let wanted = [
             measured && hidden > EDGE,
             measured && scroll.max_offset().x - hidden > EDGE,
         ];
-        let seen = state.update(cx, |state, _| {
-            for (seen, wanted) in state.seen.iter_mut().zip(wanted) {
-                *seen |= wanted;
-            }
-            state.seen
-        });
+        let seen = window
+            .use_keyed_state((id.clone(), "rail-seen"), cx, |_, _| [false; 2])
+            .update(cx, |seen, _| {
+                for (seen, wanted) in seen.iter_mut().zip(wanted) {
+                    *seen |= wanted;
+                }
+                *seen
+            });
 
         let overrides = std::mem::take(base.style());
-        let (wheeled, gliding) = (scroll.clone(), glide.clone());
-        let mut row = base
-            .id(id.clone())
+        let mut row = rail
+            .surface(base, id.clone(), FADE)
             .flex()
             .gap_3()
             .mx(-FADE)
             .px(FADE)
-            .overflow_x_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(&scroll)
-            // A touchpad already moves smoothly. A wheel jumps a whole step, which the glide
-            // eases out.
-            .on_scroll_wheel(move |event: &ScrollWheelEvent, window, _| {
-                match event.delta.precise() {
-                    true => gliding.jump(&wheeled, wheeled.offset()),
-                    false if event.delta.pixel_delta(LINE).x != Pixels::ZERO => {
-                        gliding.nudge(&wheeled, window)
-                    }
-                    false => {}
-                }
-            })
-            .fade_sides(FADE, FADE)
             .children(
                 children
                     .into_iter()
@@ -155,92 +186,118 @@ impl RenderOnce for Rail {
         let arrows = [false, true]
             .into_iter()
             .filter(|forward| seen[usize::from(*forward)])
-            .map(|forward| {
-                let wanted = wanted[usize::from(forward)];
-                arrow(&id, forward, wanted, arrows_at, &scroll, &glide, cx)
+            .map(|forward| Arrow {
+                rail: id.clone(),
+                forward,
+                wanted: wanted[usize::from(forward)],
+                at: arrows_at,
+                scroll: rail.clone(),
             });
 
-        div().relative().child(row).children(arrows)
+        div()
+            .relative()
+            .when(!measured, |this| {
+                this.on_children_prepainted(|children, window, _| {
+                    if children
+                        .first()
+                        .is_some_and(|row| row.size.width > Pixels::ZERO)
+                    {
+                        window.request_animation_frame();
+                    }
+                })
+            })
+            .child(row)
+            .children(arrows)
     }
 }
 
 /// The round button over one end of a rail that glides it most of a view further, towards the
 /// end it sits on. It is centred on the column's edge, over the inner half of the fade. While
 /// not `wanted` it fades out and lets the pointer through to the items under it.
-fn arrow(
-    rail: &ElementId,
+#[derive(IntoElement)]
+struct Arrow {
+    rail: ElementId,
     forward: bool,
     wanted: bool,
     at: Option<Pixels>,
-    scroll: &ScrollHandle,
-    glide: &Glide,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    // the active wash is translucent, so it is laid over the button's own fill to keep the
-    // cards under the arrow hidden
-    let hover = theme.secondary.blend(theme.secondary_active);
-    let (side, icon) = match forward {
-        true => ("forward", "icons/chevron-right.svg"),
-        false => ("back", "icons/chevron-left.svg"),
-    };
-    let (scroll, glide) = (scroll.clone(), glide.clone());
-    let inset = -ARROW / 2.;
+    scroll: RailScroll,
+}
 
-    let button = div()
-        .id((rail.clone(), side))
-        .absolute()
-        .map(|this| match at {
-            Some(y) => this.top(y - ARROW / 2.),
-            None => this.top(relative(0.5)).mt(-ARROW / 2.),
-        })
-        .when(forward, |this| this.right(inset))
-        .when(!forward, |this| this.left(inset))
-        .size(ARROW)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(theme.secondary)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_md()
-        .child(
-            svg()
-                .path(icons::path(icon))
-                .size(CHEVRON)
-                .text_color(theme.foreground),
-        )
-        .when(wanted, |this| {
-            this.cursor_pointer()
-                .occlude()
-                .hover(move |style| style.bg(hover))
-                .on_click(move |_, window, _| {
-                    let step = scroll.bounds().size.width * STEP;
-                    let goal = glide.goal(&scroll);
-                    let x = match forward {
-                        true => goal.x - step,
-                        false => goal.x + step,
-                    };
-                    glide.aim(&scroll, point(x, goal.y), window);
-                })
-        });
+impl RenderOnce for Arrow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            rail,
+            forward,
+            wanted,
+            at,
+            scroll,
+        } = self;
+        let theme = *cx.theme();
+        // the active wash is translucent, so it is laid over the button's own fill to keep the
+        // cards under the arrow hidden
+        let hover = theme.secondary.blend(theme.secondary_active);
+        let (side, icon) = match forward {
+            true => ("forward", "icons/chevron-right.svg"),
+            false => ("back", "icons/chevron-left.svg"),
+        };
+        let inset = -ARROW / 2.;
 
-    if cx.reduce_motion() {
-        return button
-            .opacity(f32::from(u8::from(wanted)))
-            .into_any_element();
+        let button = div()
+            .id((rail.clone(), side))
+            .absolute()
+            .map(|this| match at {
+                Some(y) => this.top(y - ARROW / 2.),
+                None => this.top(relative(0.5)).mt(-ARROW / 2.),
+            })
+            .when(forward, |this| this.right(inset))
+            .when(!forward, |this| this.left(inset))
+            .size(ARROW)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .child(
+                svg()
+                    .path(icons::path(icon))
+                    .size(CHEVRON)
+                    .text_color(theme.foreground),
+            )
+            // a hidden arrow takes no clicks, so only one that is showing reaches screen readers
+            .when(wanted, |this| {
+                this.role(gpui::accesskit::Role::Button)
+                    .aria_label(match forward {
+                        true => t!("rail-forward"),
+                        false => t!("rail-back"),
+                    })
+                    .cursor_pointer()
+                    .occlude()
+                    .glow(hover, window, cx)
+                    .on_click(move |_, window, _| {
+                        let step = scroll.handle().bounds().size.width * STEP;
+                        scroll.slide(forward, step, window);
+                    })
+            });
+
+        if cx.reduce_motion() {
+            return button
+                .opacity(f32::from(u8::from(wanted)))
+                .into_any_element();
+        }
+        // a new id on each change starts the fade again
+        let fade = SharedString::from(format!("{side}-{}", if wanted { "in" } else { "out" }));
+        button
+            .with_animation(
+                (rail, fade),
+                Animation::new(paced(ARROW_FADE)).with_easing(ease_out_cubic),
+                move |button, delta| match wanted {
+                    true => button.opacity(delta),
+                    false => button.opacity(1. - delta),
+                },
+            )
+            .into_any_element()
     }
-    // a new id on each change starts the fade again
-    let fade = SharedString::from(format!("{side}-{}", if wanted { "in" } else { "out" }));
-    button
-        .with_animation(
-            (rail.clone(), fade),
-            Animation::new(paced(ARROW_FADE)).with_easing(ease_out_cubic),
-            move |button, delta| match wanted {
-                true => button.opacity(delta),
-                false => button.opacity(1. - delta),
-            },
-        )
-        .into_any_element()
 }

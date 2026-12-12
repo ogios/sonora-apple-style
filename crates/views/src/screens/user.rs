@@ -1,33 +1,26 @@
+use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, Context, Entity, Pixels, Render, ScrollHandle, SharedString, Window, div, px,
-};
+use gpui::{AnyElement, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
-use state::{Origin, Playback, Profile};
-use ui::{ActiveTheme as _, Card, Deck, Scrollbar, Scroller, heading, vacant};
+use state::{Playback, Profile, Shelf};
+use ui::{ActiveTheme as _, Card, Label, Scrollbar, Steady};
 
 use crate::chrome::Chrome;
-use crate::shared::album_grid::{CardGrid, Revealing};
+use crate::shared::album_grid::CardGrid;
 use crate::shared::cards;
-use crate::shared::cells;
+use crate::shared::format;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
-use crate::shared::tracks::{PlaybackStatus, playback_status};
+use crate::shared::page::Page;
 use crate::shared::trouble;
 
-/// The name the playlists' cards are remembered by as they cross in from skeletons.
-const PLAYLIST_REVEAL: &str = "user-playlist";
 const FALLBACK: &str = "icons/user.svg";
 const PENDING: usize = 6;
-const STEADY: Pixels = px(0.5);
 
 pub(crate) struct UserView {
     profile: Entity<Profile>,
     playback: Entity<Playback>,
-    playback_status: PlaybackStatus,
-    /// Playlist controls also change when the same song starts from a different collection.
-    playback_origin: Option<Origin>,
     scrollbar: Entity<Scrollbar>,
-    width: Pixels,
+    width: Steady,
 }
 
 impl UserView {
@@ -46,18 +39,7 @@ impl UserView {
             cx.notify();
         })
         .detach();
-        let current_playback = playback_status(&playback, cx);
-        let current_origin = playback.read(cx).origin(cx).cloned();
-        cx.observe(&playback, |this, playback, cx| {
-            let current = playback_status(&playback, cx);
-            let origin = playback.read(cx).origin(cx);
-            if this.playback_status != current || this.playback_origin.as_ref() != origin {
-                this.playback_status = current;
-                this.playback_origin = origin.cloned();
-                cx.notify();
-            }
-        })
-        .detach();
+        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
 
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -65,10 +47,8 @@ impl UserView {
         Self {
             profile,
             playback,
-            playback_status: current_playback,
-            playback_origin: current_origin,
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id)),
-            width: Pixels::ZERO,
+            width: Steady::default(),
         }
     }
 
@@ -82,11 +62,11 @@ impl UserView {
 
         let mut strip = HeroMetaStrip::new();
         if let Some(followers) = user.and_then(|user| user.followers) {
-            let value = cells::count(followers);
+            let value = format::count(followers);
             strip = strip.text(t!("user-followers", count = followers, value = &value));
         }
         if let Some(following) = user.and_then(|user| user.following) {
-            let value = cells::count(following);
+            let value = format::count(following);
             strip = strip.text(t!("user-following", count = following, value = &value));
         }
 
@@ -99,69 +79,65 @@ impl UserView {
             .meta(strip)
     }
 
-    fn playlists(&self, window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
+    fn playlists(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let profile = self.profile.read(cx);
         let loading = profile.is_loading();
         let listed = profile.playlists();
-        let layout = CardGrid::layout(self.width);
+        let layout = CardGrid::layout(self.width.get(), window, cx);
 
-        let count = match loading {
-            true => PENDING,
-            false => listed.len(),
+        let total = listed.len();
+        let cards = match loading {
+            true => (0..PENDING)
+                .map(|place| {
+                    Card::skeleton(("user-pending", place))
+                        .tile(layout.card)
+                        .into_any_element()
+                })
+                .collect(),
+            false => listed
+                .iter()
+                .enumerate()
+                .map(|(place, playlist)| {
+                    let id = SharedString::from(format!("user-playlist-{}", playlist.id));
+                    let card = cards::playlist_card(id, playlist, &self.playback, cx)
+                        .tile(layout.card)
+                        .flat()
+                        .aria_position_in_set(place + 1)
+                        .aria_size_of_set(total);
+                    ui::held(("user-playlist-card", place), card).into_any_element()
+                })
+                .collect::<Vec<_>>(),
         };
-        let columns = layout.columns.max(1);
-        let height = Card::tile_height(layout.card, window, cx);
-        // Match the former grid's gap_y_6 while constructing only visible rows.
-        let gap = window.rem_size() * 1.5;
-        let me = cx.entity().downgrade();
-        let deck = Deck::new("user-playlist-deck")
-            .rows((0..count.div_ceil(columns)).map(|_| height))
-            .gap(gap)
-            .draw(move |row, _, cx| {
-                let Some(view) = me.upgrade() else {
-                    return div().into_any_element();
-                };
-                let this = view.read(cx);
-                let profile = this.profile.read(cx);
-                let first = row * columns;
-                let last = (first + columns).min(count);
-                let reveal = Revealing::new(PLAYLIST_REVEAL, first);
-                let cards: Vec<AnyElement> = match loading {
-                    true => reveal.skeletons(last - first, layout.card, cx),
-                    false => profile
-                        .playlists()
-                        .iter()
-                        .enumerate()
-                        .take(last)
-                        .skip(first)
-                        .map(|(place, playlist)| {
-                            cards::playlist_card(
-                                ("user-playlist", place),
-                                playlist,
-                                &this.playback,
-                                cx,
-                            )
-                            .tile(layout.card)
-                            .flat()
-                            .into_any_element()
-                        })
-                        .collect(),
-                };
-                CardGrid::new(this.width)
-                    .children(cards)
-                    .when(!loading, |grid| grid.reveals(reveal))
-                    .into_any_element()
-            });
+        let empty = cards.is_empty();
 
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(heading(t!("user-playlists"), cx))
-            .when(count == 0, |this| {
-                this.child(vacant(t!("user-playlists-empty"), cx))
+            .child({
+                let label = t!("user-playlists");
+                Label::new(label)
+                    .title()
+                    .heading("user-playlists-heading", 2)
             })
-            .when(count > 0, |this| this.child(deck))
+            .when(empty, |this| {
+                this.child(
+                    Label::new(t!("user-playlists-empty"))
+                        .vacant()
+                        .status("user-playlists-empty"),
+                )
+            })
+            .when(!empty, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .w_full()
+                        .gap_x(layout.gap)
+                        .gap_y_6()
+                        .children(cards),
+                )
+            })
     }
 }
 
@@ -170,7 +146,7 @@ impl UserView {
     /// the same profile again is the retry, since a failed load leaves the page empty.
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let id = self.profile.read(cx).id()?.to_owned();
-        let reason = match trouble::unreachable(&id, cx) {
+        let reason = match trouble::unreachable(Shelf::Streaming, cx) {
             true => None,
             false => Some(self.profile.read(cx).error()?.to_owned()),
         };
@@ -196,28 +172,39 @@ impl UserView {
 impl Render for UserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(failure) = self.failure(cx) {
-            return div().flex().flex_col().size_full().child(failure);
+            return div()
+                .id("user-failure")
+                .role(Role::Alert)
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(failure)
+                .into_any_element();
         }
 
         let theme = *cx.theme();
         let pad = theme.metrics.inset;
-        let room = cells::content_width(window, pad * 2., cx);
-        if (room - self.width).abs() >= STEADY {
-            self.width = room;
-        }
+        let room = Page::content_width(window, pad * 2., cx);
+        self.width.follow(room);
 
-        div().flex().flex_col().size_full().child(
-            crate::chrome::edge_fade(Scroller::new("user-page", &self.scrollbar), false, cx)
-                .bottom_inset(crate::chrome::Chrome::bottom(cx))
-                .p(pad)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_8()
-                        .child(self.header(cx))
-                        .child(self.playlists(window, cx)),
-                ),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                Page::new("user-page", &self.scrollbar)
+                    .hold()
+                    .side(pad)
+                    .py(pad)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_8()
+                            .child(self.header(cx))
+                            .child(self.playlists(window, cx)),
+                    ),
+            )
+            .into_any_element()
     }
 }

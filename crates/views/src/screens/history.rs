@@ -1,26 +1,25 @@
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, App, Context, Entity, Pixels, Render, ScrollHandle, SharedString, Window, div,
-};
+use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
 use music::Track;
 use state::{History, HistoryState, Playback, Sonora};
 use ui::{
-    ActiveTheme as _, Button, Listing as _, Modal, Scrollbar, Scroller, TableDelegate, TableEvent,
-    TableState, runtime, table, vacant,
+    ActiveTheme as _, Button, Label, Listing as _, Modal, Scrollbar, TableDelegate, TableEvent,
+    TableState, runtime,
 };
 
-use crate::chrome::{Searchable, Toolbar, Tooled};
-use crate::shared::cells;
+use crate::chrome::{Searchable, Tool, Toolbar, Tooled};
+use crate::shared::blend::Joined;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
-use crate::shared::page;
-use crate::shared::tracks::{HISTORY_COLUMNS, TrackSource, Tracks, drop_picked};
+use crate::shared::page::Page;
+use crate::shared::stage::Stage;
+use crate::shared::tracks::{HISTORY_COLUMNS, TrackSource, TrackTable as _, Tracks};
 
 struct HistoryTracks(Entity<History>);
 
 impl Tracks for HistoryTracks {
-    fn tracks<'a>(&self, cx: &'a App) -> &'a [Track] {
-        self.0.read(cx).tracks()
+    fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
+        self.0.read(cx).tracks().into()
     }
 
     fn is_loading(&self, cx: &App) -> bool {
@@ -30,8 +29,6 @@ impl Tracks for HistoryTracks {
 
 pub(crate) struct HistoryView {
     history: Entity<History>,
-    playback: Entity<Playback>,
-    width: Pixels,
     scrollbar: Entity<Scrollbar>,
     table: Entity<TableState<TrackSource>>,
     toolbar: Entity<Toolbar>,
@@ -45,10 +42,9 @@ impl HistoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let width = cells::table_width(window, cx);
+        let width = Page::table_width(window, cx);
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
-        let scroll = scrollbar.read(cx).scroll().clone();
         let table = cx.new(|cx| {
             let menu = cx.new(|_| Scrollbar::inset().watching(id));
             crate::shared::tracks::follow_downloads(cx);
@@ -62,9 +58,11 @@ impl HistoryView {
             .with_history(history.clone())
             .with_liked(Sonora::global(cx).library.clone())
             .table(cx.weak_entity());
-            TableState::new(TableDelegate::new(source, width, cx), cx).follow(scroll)
+            TableState::new(TableDelegate::new(source, width, cx), cx).follow(&scrollbar, cx)
         });
 
+        let chrome = crate::chrome::Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&history, |this, _, cx| {
             this.table.rebuild(cx);
             cx.notify();
@@ -82,13 +80,9 @@ impl HistoryView {
         })
         .detach();
         cx.subscribe(&table, |this, _, event, cx| match event {
-            TableEvent::DoubleClicked(display) => {
-                page::play(&this.table, &this.playback, *display, cx);
-            }
-            TableEvent::Activated(display) => {
-                page::play_or_toggle(&this.table, &this.playback, *display, cx);
-            }
-            TableEvent::Removed => drop_picked(&this.table, cx),
+            TableEvent::DoubleClicked(display) => this.table.play(*display, cx),
+            TableEvent::Activated(display) => this.table.play_or_toggle(*display, cx),
+            TableEvent::Removed => this.table.drop_picked(cx),
             _ => {}
         })
         .detach();
@@ -96,8 +90,6 @@ impl HistoryView {
         let toolbar = Toolbar::searchable(&cx.entity(), cx);
         Self {
             history,
-            playback,
-            width,
             scrollbar,
             table,
             toolbar,
@@ -135,7 +127,8 @@ impl HistoryView {
         PageHero::new("history-hero", t!("nav-history"))
             .fallback("icons/rotate-ccw-clock.svg")
             .accent()
-            .eyebrow(t!("detail-playlist"))
+            .when(Stage::shown(cx), PageHero::shadowed)
+            .eyebrow(t!("kind-playlist"))
             .meta(strip)
             .actions(
                 div().flex().items_center().child(
@@ -178,32 +171,38 @@ impl HistoryView {
         self.clearing = false;
         cx.notify();
     }
+
+    /// Reads the provider's older plays once the page is scrolled to within a screen of its end,
+    /// so the next ones are in before the list runs out. Not while a search narrows the list,
+    /// whose end is always in sight and would read the whole history.
+    fn read_on(&self, cx: &mut Context<Self>) {
+        let scroll = self.scrollbar.read(cx).scroll();
+        let left = scroll.max_offset().y + scroll.offset().y;
+        if left >= scroll.bounds().size.height
+            || self.table.filtering(cx)
+            || !self.history.read(cx).has_more()
+        {
+            return;
+        }
+        let history = self.history.clone();
+        cx.defer(move |cx| history.update(cx, |history, cx| history.more(cx)));
+    }
 }
 
 impl Render for HistoryView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.table.claim(cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inset = cx.theme().metrics.inset;
-        let width = cells::table_width(window, cx);
-        if (width - self.width).abs() >= gpui::px(0.5) {
-            self.width = width;
-            self.table.set_width(width, cx);
-        }
-
-        let scroll = self.scrollbar.read(cx).scroll().clone();
-        let viewport = page::viewport(&scroll, inset, window);
-        self.table
-            .update(cx, |table, _| table.set_viewport(viewport));
+        self.read_on(cx);
 
         let note = self.note(cx);
-        let page =
-            crate::chrome::edge_fade(Scroller::new("history-page", &self.scrollbar), true, cx)
-                .bottom_inset(crate::chrome::Chrome::bottom(cx))
-                .pt(inset)
-                .pb(inset)
-                .child(div().px(inset).child(self.header(cx)))
-                .child(table(&self.table).mx(cells::table_gutter(cx)))
-                .when_some(note, |this, note| this.child(vacant(note, cx)));
+        let page = Page::new("history-page", &self.scrollbar)
+            .pt(inset)
+            .pb(inset)
+            .child(Stage::new(self.header(cx), &self.scrollbar).accent())
+            .table(&self.table)
+            .when_some(note, |this, note| {
+                this.child(Label::new(note).vacant().status("history-empty"))
+            });
 
         div()
             .size_full()
@@ -228,7 +227,7 @@ impl Tooled for HistoryView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, _cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, _cx: &App) -> Vec<Tool> {
         Vec::new()
     }
 }

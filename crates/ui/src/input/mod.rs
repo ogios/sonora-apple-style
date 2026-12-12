@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::actions;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString,
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, Global,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString,
     UTF16Selection, Window, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -46,6 +46,10 @@ pub const INPUT_CONTEXT: &str = "Input";
 
 const CARET: Pixels = px(2.);
 const CARET_LINES: f32 = 1.25;
+/// The characters DirectWrite starts a new line at.
+const LINE_BREAKS: [char; 7] = [
+    '\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
+];
 /// Whether the platform has an X11 or Wayland primary selection, which GPUI exposes only on
 /// Linux and FreeBSD.
 const PRIMARY_SELECTION: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
@@ -55,6 +59,20 @@ const PRIMARY_SELECTION: bool = cfg!(any(target_os = "linux", target_os = "freeb
 static PRIMARY_PASTE: AtomicBool = AtomicBool::new(true);
 
 type Motion = fn(&str, usize) -> usize;
+
+/// Set while a press that `keep_focus` claimed for a field is dispatched, so the field it landed
+/// outside of does not let go of the focus.
+#[derive(Default)]
+struct Kept(bool);
+
+impl Global for Kept {}
+
+/// Where the keyboard goes when a field or menu lets go of it with nothing earlier to hand it
+/// back to. A window without focus sends shortcuts and the actions buttons dispatch only to its
+/// root element, so an app points this at the view that handles them.
+pub struct FocusFallback(Option<FocusHandle>);
+
+impl Global for FocusFallback {}
 
 /// Re-reads GNOME's middle-click paste switch through the settings portal and repaints every
 /// window when it changed. A desktop that does not expose the switch keeps middle-click paste on.
@@ -83,9 +101,66 @@ pub fn refresh_primary_paste(cx: &mut App) {
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn refresh_primary_paste(_cx: &mut App) {}
 
+/// Keeps the focused field focused through the press being dispatched now. A panel that hangs
+/// off a field, such as a `Dropdown` under it, calls this from a capture listener.
+pub(crate) fn keep_focus(window: &mut Window, cx: &mut App) {
+    cx.set_global(Kept(true));
+    // The field decides in a call deferred before this one, and the hold outlives it by one more
+    // deferral whichever of the two listeners ran first.
+    window.defer(cx, |window, cx| {
+        window.defer(cx, |_, cx| cx.set_global(Kept(false)))
+    });
+}
+
+impl FocusFallback {
+    /// Makes `fallback` the place `release` hands the keyboard to. `None` leaves the window
+    /// without focus instead.
+    pub fn set(fallback: Option<FocusHandle>, cx: &mut App) {
+        if cx.try_global::<Self>().map(|kept| &kept.0) == Some(&fallback) {
+            return;
+        }
+        cx.set_global(Self(fallback));
+    }
+
+    pub fn get(cx: &App) -> Option<FocusHandle> {
+        cx.try_global::<Self>()
+            .and_then(|fallback| fallback.0.clone())
+    }
+
+    /// Takes the keyboard from whatever holds it and gives it to the focus fallback at once, so
+    /// an action dispatched before the next frame still finds its handler.
+    pub fn release(window: &mut Window, cx: &mut App) {
+        match Self::get(cx) {
+            Some(fallback) => window.focus(&fallback, cx),
+            None => window.blur(cx),
+        }
+    }
+}
+
+/// Moving focus from code that runs while a frame draws.
+pub trait FocusAfterFrame {
+    /// Moves focus here once the frame being drawn has finished. Code that runs while a frame
+    /// draws calls this rather than `Window::focus`, because moving focus mid-frame reports two
+    /// focused nodes to the accessibility tree and a debug build panics on that.
+    fn focus_after_frame(&self, window: &mut Window, cx: &mut App);
+}
+
+impl FocusAfterFrame for FocusHandle {
+    fn focus_after_frame(&self, window: &mut Window, cx: &mut App) {
+        let focus = self.clone();
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
+    }
+}
+
 /// Whether a middle click in a field pastes the primary selection right now.
 fn primary_paste() -> bool {
     PRIMARY_SELECTION && PRIMARY_PASTE.load(Ordering::Relaxed)
+}
+
+/// `text` on one line: every line break becomes one space, `\r\n` included. A field holds one
+/// line, and GPUI on Windows draws nothing for a line with more than four line breaks.
+pub fn single_line(text: &str) -> String {
+    text.replace("\r\n", " ").replace(LINE_BREAKS, " ")
 }
 
 fn clamp_offset(text: &str, offset: usize) -> usize {
@@ -99,6 +174,23 @@ fn clamp_offset(text: &str, offset: usize) -> usize {
 fn clamp_range(text: &str, range: &Range<usize>) -> Range<usize> {
     let start = clamp_offset(text, range.start);
     start..clamp_offset(text, range.end).max(start)
+}
+
+/// The stretch of `bounds` between the carets at `range.start` and `range.end` of a `line` drawn
+/// from `left`. In right-to-left text the caret at the start sits right of the one at the end, so
+/// the two are taken in whichever order they fall.
+fn span(
+    line: &ShapedLine,
+    range: Range<usize>,
+    left: Pixels,
+    bounds: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let start = left + line.x_for_index(range.start);
+    let end = left + line.x_for_index(range.end);
+    Bounds::from_corners(
+        point(start.min(end), bounds.top()),
+        point(start.max(end), bounds.bottom()),
+    )
 }
 
 const MASK: &str = "•";
@@ -223,16 +315,26 @@ fn offset_to_utf16(text: &str, offset: usize) -> usize {
 pub struct Input {
     focus_handle: FocusHandle,
     hint: SharedString,
+    /// The Fluent key of what a screen reader calls the field, when that differs from its hint.
+    name: Option<SharedString>,
     icon: Option<SharedString>,
     compact: bool,
     tucked: bool,
     blurred: bool,
+    /// Whether the field draws no fill or border of its own, for one that is the whole surface
+    /// it sits on.
+    bare: bool,
     clearable: bool,
     masked: bool,
     /// Whether the text keeps to the field's end rather than its start, as a column of numbers.
     end: bool,
+    /// Whether the field holds something that was turned down, which its border shows in the
+    /// danger colour until it is cleared.
+    invalid: bool,
     /// The Fluent key of the muted unit drawn after the text inside the field.
     suffix: Option<SharedString>,
+    /// Text drawn muted at the field's end, after the text, that changes on its own.
+    trailing: Option<SharedString>,
     /// The keystroke that focuses the field, drawn as keys at its end while it is empty.
     shortcut: Option<SharedString>,
     content: SharedString,
@@ -241,9 +343,18 @@ pub struct Input {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// How far the text is scrolled left under the field, so the caret stays in sight when the
+    /// text is wider than the field.
+    scroll: Pixels,
     selecting: bool,
     selected_word: Option<Range<usize>>,
     context_menu: Option<Point<Pixels>>,
+    /// A press landed outside the field while its context menu was open, during this frame. If
+    /// the menu closes on that press without an item picked, the press dismissed it and the field
+    /// lets go of the focus.
+    pressed_out: bool,
+    /// When the focus ring last came or went, so the render can fade it between the two.
+    ring: crate::motion::Movement,
 }
 
 impl Input {
@@ -251,14 +362,18 @@ impl Input {
         Self {
             focus_handle: cx.focus_handle(),
             hint: hint.into(),
+            name: None,
             icon: None,
             compact: false,
             tucked: false,
             blurred: false,
+            bare: false,
             clearable: false,
             masked: false,
             end: false,
+            invalid: false,
             suffix: None,
+            trailing: None,
             shortcut: None,
             content: SharedString::default(),
             selected_range: 0..0,
@@ -266,9 +381,12 @@ impl Input {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll: Pixels::ZERO,
             selecting: false,
             selected_word: None,
             context_menu: None,
+            pressed_out: false,
+            ring: crate::motion::Movement::new(false),
         }
     }
 
@@ -296,6 +414,13 @@ impl Input {
         self
     }
 
+    /// Drops the field's fill and border and gives it a list row's height and a larger icon,
+    /// for a field that fills the surface around it, such as the line atop the quick search.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
     pub fn clearable(mut self) -> Self {
         self.clearable = true;
         self
@@ -303,6 +428,13 @@ impl Input {
 
     pub fn masked(mut self) -> Self {
         self.masked = true;
+        self
+    }
+
+    /// Names the field for screen readers with the Fluent message `key`, for a field whose hint is
+    /// an example rather than what it asks for. The hint is then read as the placeholder.
+    pub fn name(mut self, key: impl Into<SharedString>) -> Self {
+        self.name = Some(key.into());
         self
     }
 
@@ -327,11 +459,29 @@ impl Input {
         }
     }
 
+    /// Draws `text` muted at the field's end, after the text, in even digits: a value that
+    /// changes on its own, such as the moment a comment lands at. It redraws only when it differs.
+    pub fn set_trailing(&mut self, text: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.trailing != text {
+            self.trailing = text;
+            cx.notify();
+        }
+    }
+
     /// Shows `keystroke`, the shortcut that focuses the field, as a row of keys at its end while
     /// the field is empty. It is spelled as key bindings are, such as `"secondary-f"`.
     pub fn shortcut(mut self, keystroke: impl Into<SharedString>) -> Self {
         self.shortcut = Some(keystroke.into());
         self
+    }
+
+    /// Changes the keystroke drawn at the field's end, for a shortcut the user rebinds. `None`
+    /// draws none.
+    pub fn set_shortcut(&mut self, keystroke: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.shortcut != keystroke {
+            self.shortcut = keystroke;
+            cx.notify();
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -341,6 +491,14 @@ impl Input {
     pub fn set_hint(&mut self, hint: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.hint = hint.into();
         cx.notify();
+    }
+
+    /// Marks the field as holding something that was turned down, or clears the mark.
+    pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
+        if self.invalid != invalid {
+            self.invalid = invalid;
+            cx.notify();
+        }
     }
 
     /// Draws the content as dots, or stops. Offsets stay content offsets either way, so the
@@ -401,7 +559,28 @@ impl Input {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    /// Whether the text reads right to left, going by its first letter that has a direction. The
+    /// arrow keys then move the other way through it, so the caret still goes where they point.
+    fn right_to_left(&self) -> bool {
+        unicode_bidi::get_base_direction(&*self.content) == unicode_bidi::Direction::Rtl
+    }
+
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        match self.right_to_left() {
+            true => self.forward(window, cx),
+            false => self.back(window, cx),
+        }
+    }
+
+    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        match self.right_to_left() {
+            true => self.back(window, cx),
+            false => self.forward(window, cx),
+        }
+    }
+
+    /// Moves the caret one character towards the start of the text.
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let prev = previous_boundary(&self.content, self.cursor());
             if prev == self.cursor() {
@@ -414,7 +593,8 @@ impl Input {
         }
     }
 
-    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+    /// Moves the caret one character towards the end of the text.
+    fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let next = next_boundary(&self.content, self.cursor());
             if next == self.cursor() {
@@ -428,27 +608,49 @@ impl Input {
     }
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(previous_word, true, cx);
+        match self.right_to_left() {
+            true => self.step(next_word, false, cx),
+            false => self.step(previous_word, true, cx),
+        }
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(next_word, false, cx);
+        match self.right_to_left() {
+            true => self.step(previous_word, true, cx),
+            false => self.step(next_word, false, cx),
+        }
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend(previous_boundary, cx);
+        let motion: Motion = match self.right_to_left() {
+            true => next_boundary,
+            false => previous_boundary,
+        };
+        self.extend(motion, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend(next_boundary, cx);
+        let motion: Motion = match self.right_to_left() {
+            true => previous_boundary,
+            false => next_boundary,
+        };
+        self.extend(motion, cx);
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend(previous_word, cx);
+        let motion: Motion = match self.right_to_left() {
+            true => next_word,
+            false => previous_word,
+        };
+        self.extend(motion, cx);
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.extend(next_word, cx);
+        let motion: Motion = match self.right_to_left() {
+            true => previous_word,
+            false => next_word,
+        };
+        self.extend(motion, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -563,10 +765,9 @@ impl Input {
         self.insert_pasted(&pasted, window, cx);
     }
 
-    /// Inserts pasted `text` over the selection, flattening newlines since the field holds one
-    /// line.
+    /// Inserts pasted `text` over the selection, on one line.
     fn insert_pasted(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+        self.replace_text_in_range(None, &single_line(text), window, cx);
     }
 
     fn show_character_palette(
@@ -601,6 +802,7 @@ impl Input {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.pressed_out = false;
         self.focus(window, cx);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if event.button == MouseButton::Middle {
@@ -634,11 +836,64 @@ impl Input {
         }
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Lets go of the focus when a press lands outside the field, so a click on the page around
+    /// it stops the typing. The decision waits until the press has been dispatched, so whatever
+    /// focusable thing it hit keeps the focus and a panel hanging off the field can hold it with
+    /// `keep_focus`. With the context menu open the press may pick one of its items, so the
+    /// decision waits for `context_menu_closed`. A press the menu takes without closing, as on
+    /// its padding, is forgotten by the next frame, so a later Escape keeps the focus.
+    fn on_mouse_down_out(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.is_some() {
+            self.pressed_out = true;
+            cx.on_next_frame(window, |this, _, _| this.pressed_out = false);
+            return;
+        }
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let field = cx.entity().downgrade();
+        let focus = self.focus_handle.clone();
+        window.defer(cx, move |window, cx| {
+            let kept = cx.try_global::<Kept>().is_some_and(|kept| kept.0);
+            if kept || !focus.is_focused(window) {
+                return;
+            }
+            FocusFallback::release(window, cx);
+            field
+                .update(cx, |this, cx| {
+                    this.selecting = false;
+                    cx.notify();
+                })
+                .ok();
+        });
+    }
+
+    /// Closes the context menu. A pick clears the menu before this runs, so a menu still open
+    /// here was dismissed, and one dismissed by a press outside takes the focus with it. Escape
+    /// leaves the focus in the field.
+    fn context_menu_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dismissed = self.context_menu.take().is_some();
+        let pressed_out = std::mem::take(&mut self.pressed_out);
+        if dismissed && pressed_out && self.focus_handle.is_focused(window) {
+            self.selecting = false;
+            FocusFallback::release(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Extends a drag selection to the text under `position`, which may lie outside the field.
+    /// Past either edge it reaches into the text scrolled out of sight there, and the caret then
+    /// scrolls that text into view, so every move beyond the edge reveals more of it.
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.selecting {
             return;
         }
-        let offset = self.offset_for(event.position);
+        let offset = self.offset_for(position);
         match self.selected_word.clone() {
             Some(anchor) => self.select_words(anchor, offset, cx),
             None => self.select_to(offset, cx),
@@ -650,13 +905,12 @@ impl Input {
         self.selected_word = None;
     }
 
+    /// The text offset nearest to `position`. A point left of the line takes its visual start,
+    /// which is the logical end of right-to-left text.
     fn offset_for(&self, position: Point<Pixels>) -> usize {
         let Some((bounds, line)) = self.last_bounds.as_ref().zip(self.last_layout.as_ref()) else {
             return 0;
         };
-        if position.x < bounds.left() {
-            return 0;
-        }
         let offset = line.closest_index_for_x(position.x - bounds.left());
         match self.masked && !self.content.is_empty() {
             true => content_at(&self.content, offset),
@@ -816,15 +1070,11 @@ impl EntityInputHandler for Input {
             true => mask_map(&self.content)[offset],
             false => offset,
         };
-        Some(Bounds::from_corners(
-            point(
-                bounds.left() + line.x_for_index(at(range.start)),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + line.x_for_index(at(range.end)),
-                bounds.bottom(),
-            ),
+        Some(span(
+            line,
+            at(range.start)..at(range.end),
+            bounds.left() - self.scroll,
+            bounds,
         ))
     }
 
@@ -850,6 +1100,16 @@ mod tests {
     use super::*;
 
     const MULTI: &str = "héllo wörld";
+
+    #[test]
+    fn flattens_every_line_break() {
+        assert_eq!(single_line("a\r\nb\rc\nd"), "a b c d");
+        assert_eq!(single_line("a\r\n\r\nb"), "a  b");
+        assert_eq!(
+            single_line("a\u{2028}b\u{85}c\u{b}d\u{c}e\u{2029}f"),
+            "a b c d e f"
+        );
+    }
 
     #[test]
     fn clamps_past_the_end() {

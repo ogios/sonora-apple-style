@@ -2,16 +2,20 @@
 //! draws them, held still in the middle of a karaoke line so every lyrics setting shows the
 //! moment it changes. The line being sung is in Japanese, so romanization has something to add.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, Pixels, Window, div};
-use music::{LyricsLine, LyricsWord, RomanizedText, Voice, WritingSystem};
-use state::RomanizationScripts;
+use gpui::{Context, Div, Pixels, Render, Window, div};
+use music::{LyricsLine, LyricsWord, RomanizedText, WritingSystem};
+use state::{RomanizationScripts, Sonora};
 use ui::{ActiveTheme as _, Theme};
 
-use crate::chrome::{VerseLook, verse, verse_sizes};
-use crate::screens::settings::{Layout, SettingsView};
+use super::PreviewFrame;
+use super::Stage;
+use crate::chrome::{VerseLook, verse, verse_gap, verse_sizes};
+use crate::screens::settings::Layout;
+use crate::shared::ambient::Landed;
 
 /// How tall the preview stands for its width.
 const ASPECT: f32 = 0.4;
@@ -39,8 +43,12 @@ const SAMPLE: [&str; 5] = [
 ];
 const ROMANIZED: &str = "settings-lyrics-sample-romanized";
 
-/// What the Lyrics page's preview keeps between frames, which is nothing, since it never moves.
-pub(in crate::screens::settings) struct LyricsPreview;
+/// The Lyrics page's preview: the sample lines as Now playing draws them at its text size, over
+/// the ambient field while that is on. It never moves, and the field drifting under it draws only
+/// the preview and the page around it.
+pub(in crate::screens::settings) struct LyricsPreview {
+    stage: Rc<Stage>,
+}
 
 /// The lyrics settings the preview follows.
 #[derive(Clone, Copy)]
@@ -51,53 +59,59 @@ struct Look {
 }
 
 impl LyricsPreview {
-    pub(in crate::screens::settings) fn new(_cx: &mut Context<SettingsView>) -> Self {
-        Self
+    pub(in crate::screens::settings) fn new(stage: Rc<Stage>, cx: &mut Context<Self>) -> Self {
+        // over the field the lines wear the colours sampled off the cover, so they redraw once
+        // those land
+        cx.subscribe(&stage.ambient, |_, _, _: &Landed, cx| cx.notify())
+            .detach();
+        Self { stage }
     }
 }
 
-/// The Lyrics page's preview: the sample lines as Now playing draws them at its text size, over
-/// the ambient field while that is on.
-pub(in crate::screens::settings) fn preview(
-    _state: &LyricsPreview,
-    view: &SettingsView,
-    window: &mut Window,
-    cx: &mut Context<SettingsView>,
-) -> Option<AnyElement> {
-    let theme = *cx.theme();
-    let height = (Layout::of(window, cx).width * ASPECT).round();
+impl Render for LyricsPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = (Layout::of(window, cx).width * ASPECT).round();
+        let settings = Sonora::global(cx).settings.clone();
+        let field = settings.read(cx).ambient().then(|| {
+            let cover = self.stage.sample(cx).large_cover(cx);
+            self.stage.ambient(cover, cx)
+        });
+        // over the field the lines wear what fullscreen would, not the theme around them
+        let theme = match &field {
+            Some(field) => field.read(cx).theme(cx),
+            None => *cx.theme(),
+        };
 
-    let settings = view.settings.read(cx);
-    let look = Look {
-        karaoke: settings.karaoke_lyrics(),
-        blur: settings.blur_lyrics(),
-        scripts: settings
-            .romanized_lyrics()
-            .then(|| settings.romanization_scripts()),
-    };
-    let sizes = verse_sizes(false, settings.fullscreen_lyrics_scale(), &theme);
-    let field = settings.ambient().then(|| {
-        let cover = view.previews.playing_or_picked(cx).large_cover(cx);
-        view.previews.ambient(cover, cx)
-    });
+        let settings = settings.read(cx);
+        let look = Look {
+            karaoke: settings.karaoke_lyrics(),
+            blur: settings.blur_lyrics(),
+            scripts: settings
+                .romanized_lyrics()
+                .then(|| settings.romanization_scripts()),
+        };
+        let sizes = verse_sizes(false, settings.fullscreen_lyrics_scale(), &theme);
+        let on = settings.lyrics_enabled();
+        let sheet = div()
+            .relative()
+            .w_full()
+            .h(height)
+            .bg(theme.background)
+            .children(field)
+            .child(lines(look, sizes, height, &theme))
+            .when(!on, |sheet| sheet.opacity(super::DIMMED));
 
-    let sheet = div()
-        .relative()
-        .w_full()
-        .h(height)
-        .bg(theme.background)
-        .children(field)
-        .child(lines(look, sizes, height, theme));
-
-    Some(super::framed(sheet, cx).into_any_element())
+        PreviewFrame::new(sheet)
+    }
 }
 
 /// The sample lines around the one being sung, drawn the way the sheet draws them at the verse
 /// and lane sizes in `sizes`, over the whole of a parent `height` tall. The one being sung starts
 /// at `ANCHOR` of the height whatever the sizes, so a large text size never pushes it out of view.
-fn lines(look: Look, sizes: (Pixels, Pixels), height: Pixels, theme: Theme) -> Div {
+fn lines(look: Look, sizes: (Pixels, Pixels), height: Pixels, theme: &Theme) -> Div {
     let lines = sample();
     let (size, lane) = sizes;
+    let gap = verse_gap(size);
     let position = lines[SUNG_LINE].start + SUNG.mul_f32(STILL);
     let verse_at = |index: usize| {
         let sung = index == SUNG_LINE;
@@ -133,11 +147,11 @@ fn lines(look: Look, sizes: (Pixels, Pixels), height: Pixels, theme: Theme) -> D
                 .left_0()
                 .right_0()
                 .bottom(height - anchor)
-                .pb_4()
+                .pb(gap)
                 .px(theme.metrics.inset)
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap(gap)
                 .children((SUNG_LINE - AROUND..SUNG_LINE).map(verse_at)),
         )
         .child(
@@ -149,7 +163,7 @@ fn lines(look: Look, sizes: (Pixels, Pixels), height: Pixels, theme: Theme) -> D
                 .px(theme.metrics.inset)
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap(gap)
                 .children((SUNG_LINE..lines.len()).map(verse_at)),
         )
 }
@@ -172,8 +186,7 @@ fn sample() -> Vec<LyricsLine> {
                 words: Some(timed(&text, start)),
                 text,
                 romanized,
-                secondary: Vec::new(),
-                voice: Voice::Lead,
+                ..Default::default()
             }
         })
         .collect()

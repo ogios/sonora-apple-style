@@ -20,88 +20,34 @@
 \
 [![Discord](https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/a8N8Tx23rV)
 [![Matrix](https://img.shields.io/badge/Matrix-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#sonora:nolight.dev)
+[![Support us](https://img.shields.io/badge/Support_us-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/R5A72AGYNZ)
 
-### A native music streaming client, built with Rust and GPUI
+### A native, familiar music streaming client
 
 Stream from your favorite services and play local files — all in one **native** app.
 </div>
 
 <div align="center">
-  <p><b>Make room for your music</b></p>
-  <table>
-    <tr>
-      <td width="44%" align="center" valign="top">
-        <a href="./.github/screenshots/layout-lyrics.webp">
-          <img src="./.github/screenshots/layout-lyrics.webp" alt="Sonora home with both sidebars visible and synchronized lyrics in the right sidebar" width="100%">
-        </a>
-        <br>
-        <sub>Lyrics alongside your music</sub>
-      </td>
-      <td width="44%" align="center" valign="top">
-        <a href="./.github/screenshots/layout-focus.webp">
-          <img src="./.github/screenshots/layout-focus.webp" alt="Sonora home with both sidebars hidden to give recommendations the full window width" width="100%">
-        </a>
-        <br>
-        <sub>Both sidebars hidden</sub>
-      </td>
-      <td width="12%" align="center" valign="top">
-        <a href="./.github/screenshots/queue.webp">
-          <img src="./.github/screenshots/queue.webp" alt="The right sidebar showing the current song, upcoming tracks, and similar tracks" width="100%">
-        </a>
-        <br>
-        <sub>Queue</sub>
-      </td>
-    </tr>
-  </table>
-
-  <p><b>Explore artists, albums, and recommendations</b></p>
-  <table>
-    <tr>
-      <td width="33%" align="center" valign="top">
-        <a href="./.github/screenshots/artist.webp">
-          <img src="./.github/screenshots/artist.webp" alt="Vansire artist page with a full-width artist photo and popular songs; the right sidebar is hidden" width="100%">
-        </a>
-        <br>
-        <sub>Artist</sub>
-      </td>
-      <td width="34%" align="center" valign="top">
-        <a href="./.github/screenshots/album.webp">
-          <img src="./.github/screenshots/album.webp" alt="After Fillmore County album page with tracks and recommendations; the right sidebar is hidden" width="100%">
-        </a>
-        <br>
-        <sub>Album</sub>
-      </td>
-      <td width="33%" align="center" valign="top">
-        <a href="./.github/screenshots/home.webp">
-          <img src="./.github/screenshots/home.webp" alt="YouTube Music home with quick picks, trending songs, and playlists; the right sidebar is hidden" width="100%">
-        </a>
-        <br>
-        <sub>Home</sub>
-      </td>
-    </tr>
-  </table>
-
-  <p><b>Follow every line in fullscreen</b></p>
-  <table>
-    <tr>
-      <td width="50%" align="center" valign="top">
-        <a href="./.github/screenshots/fullscreen-clean.webp">
-          <img src="./.github/screenshots/fullscreen-clean.webp" alt="Every Time Around playing in fullscreen with automatically scrolling synchronized lyrics and hidden playback controls" width="100%">
-        </a>
-        <br>
-        <sub>Lyrics in focus · controls hidden</sub>
-      </td>
-      <td width="50%" align="center" valign="top">
-        <a href="./.github/screenshots/fullscreen-controls.webp">
-          <img src="./.github/screenshots/fullscreen-controls.webp" alt="Every Time Around playing in fullscreen with synchronized lyrics and visible playback controls" width="100%">
-        </a>
-        <br>
-        <sub>Playback controls at hand</sub>
-      </td>
-    </tr>
-  </table>
-
-  <p><sub>Captured on Linux with the Liquid Glass style. Adaptive themes are optional; appearance is customizable.</sub></p>
+    <table>
+      <tr>
+        <td colspan="2">
+          <img width="1660" height="1030" alt="Fullscreen lyrics of The Emptiness Machine" src="./.github/screenshots/now-playing.png" />
+        </td>
+      </tr>
+      <tr>
+        <td width="50%">
+          <img width="1660" height="1030" alt="The Eternal Blue album with the queue open" src="./.github/screenshots/album.png" />
+        </td>
+        <td width="50%">
+          <img width="1660" height="1030" alt="The Kinokoteikoku artist page with romanized lyrics" src="./.github/screenshots/artist.png" />
+        </td>
+      </tr>
+    </table>
+</div>
+<div align="center">
+    <sub>
+      Adaptive themes are optional. Everything is (or will be) customizable.
+    </sub>
 </div>
 
 > [!IMPORTANT]
@@ -113,16 +59,6 @@ Stream from your favorite services and play local files — all in one **native*
 >
 > Features aimed at ripping, downloading, distributing, or gaining access to protected streaming content are out of scope for the project.
 
-## Features
-
-- **Apple Music, Spotify, YouTube Music, Deezer, Tidal, NetEase Cloud Music, Subsonic/Navidrome** and local playback
-- Gapless playback, audio normalization, shuffle, sleep timer
-- Synced/karaoke lyrics, background vocals, and romanization
-- Scrobbling with LastFM, ListenBrainz, LibreFM, and Maloja
-- Themes, fonts, icons, transparency, blur, and window styling
-- Discord Rich Presence, native file opening
-- macOS, Windows, Linux, and (probably) FreeBSD support
-
 ## Installation
 
 ### macOS
@@ -133,11 +69,7 @@ Install with [Brew](https://brew.sh/):
 brew install --cask nolight132/tap/sonora
 ```
 
-After installing (thanks Apple):
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Sonora.app
-```
+Or install the [disk image](https://github.com/sonorahq/sonora/releases/latest), which updates itself.
 
 ### Linux
 
@@ -149,28 +81,29 @@ Install from the AUR with your AUR helper of choice:
 yay -S sonora-bin
 ```
 
-`sonora-bin` installs the prebuilt release binary. `sonora` builds the same version from source
-instead, which takes a while on a Rust and GPUI tree but links against your own system libraries:
+Or:
 
 ```sh
 yay -S sonora
 ```
 
-Either `pipewire-alsa` or `pulseaudio-alsa` is required, matching your sound server. Sonora
-warns you at startup when the one your sound server needs is missing.
-
 #### Flatpak
-
-Add the Sonora repository (updates with `flatpak update`):
 
 ```sh
 flatpak install --user https://sonorahq.github.io/sonora/sonora.flatpakref
 ```
 
+#### Snap
+
+Install from the [Snap Store](https://snapcraft.io/sonora): 
+
+```sh
+sudo snap install sonora
+```
+
 #### AppImage
 
-Download the `x86_64` AppImage from the
-[latest release](https://github.com/sonorahq/sonora/releases/latest), make it executable and run
+Download from the [latest release](https://github.com/sonorahq/sonora/releases/latest), make it executable and run
 it:
 
 ```sh
@@ -178,39 +111,45 @@ chmod +x sonora-*.AppImage
 ./sonora-*.AppImage
 ```
 
-An `aarch64` build is published beside it. The AppImage carries no Vulkan driver and no ALSA
-bridge, so both still come from your system. It does not update itself, but it carries its update
-information, so [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) or an
-AppImage manager such as [AppManager](https://github.com/kem-a/AppManager) can fetch a new release
-for you.
+#### Other distributions
+
+Some distributions package Sonora themselves. [Repology](https://repology.org/project/sonora/versions) lists them.
+
+[![Packaging status](https://repology.org/badge/vertical-allrepos/sonora.svg)](https://repology.org/project/sonora/versions)
 
 ### Nix
 
-```nix
-inputs.sonora.url = "github:sonorahq/sonora";
-```
-
-```text
-inputs.sonora.packages.${system}.default     (prebuilt where available, else from source)
-inputs.sonora.packages.${system}.sonora      (same as default)
-inputs.sonora.packages.${system}.sonora-bin  (prebuilt, x86_64-linux, aarch64-linux, aarch64-darwin)
-inputs.sonora.packages.${system}.sonora-src  (always built from source)
-```
-
-The prebuilt package downloads the latest tagged release. `sonora-src` compiles whatever
-revision of the flake you point it at, so pin the input to a tag such as
-`github:sonorahq/sonora/v0.43.0` to build a release. Building from source on macOS needs Xcode
-added to the Nix store, because the shaders compile with Apple's Metal compiler.
-
-You can set configuration options via the included Home Manager module under `programs.sonora`:
+Pick a channel with the input's ref and install `inputs.sonora.packages.${system}.default`:
 
 ```nix
-{
-  imports = [ inputs.sonora.homeManagerModules.default ];
+inputs.sonora.url = "github:sonorahq/sonora/stable";   # the latest release
+inputs.sonora.url = "github:sonorahq/sonora/nightly";  # the nightly
+inputs.sonora.url = "github:sonorahq/sonora";          # main
+```
+
+Every channel is built for x86_64-linux and aarch64-linux and pushed to a binary cache, and `stable` only moves to a
+release once its build is there. Trust the cache and Nix downloads Sonora instead of compiling it:
+
+```nix
+nix.settings = {
+  extra-substituters = [ "https://sonora.cachix.org" ];
+  extra-trusted-public-keys = [ "sonora.cachix.org-1:qbPeDsvZPbwUWHpQS5Oe0bjz5oHAVscHem+MCzwrc9Q=" ];
+};
+```
+
+Building from source on macOS needs Xcode added to the Nix store, because the shaders compile with Apple's Metal compiler.
+
+Configuration with NixOS or Home Manager is provided by the module under `programs.sonora`.
+
+```nix
+{ inputs, ... }: {
+  imports = [ inputs.sonora.nixosModules.default ]; # NixOS
+  # imports = [ inputs.sonora.homeModules.default ]; # Home Manager
   programs.sonora = {
     enable = true;
     settings = {
-      provider = "youtube";
+      general.provider = "youtube";
+      playback.gapless = true;
       appearance.theme = "dark";
     };
   };
@@ -218,6 +157,14 @@ You can set configuration options via the included Home Manager module under `pr
 ```
 
 ### Windows
+
+#### WinGet
+
+Install with [WinGet](https://github.com/microsoft/winget-cli), which comes with Windows 10 and 11:
+
+```powershell
+winget install SonoraHQ.Sonora
+```
 
 #### Installer
 
@@ -229,29 +176,20 @@ on Windows on ARM.
 
 Download the latest `windows-msvc.exe` for your architecture from [Releases](https://github.com/sonorahq/sonora/releases/latest).
 
+### Nightly
+
+[Nightly builds](https://github.com/sonorahq/sonora/releases/tag/nightly-build) are available.
+
+```sh
+brew install --cask nolight132/tap/sonora-nightly
+yay -S sonora-nightly-bin
+nix run github:sonorahq/sonora/nightly
+```
+
 ## Community
 
 Feel free to join our [Discord](https://discord.gg/a8N8Tx23rV) server and [Matrix](https://matrix.to/#/#sonora:nolight.dev) space.
 Discord is the primary one, but we do have a Matrix bridge.
-
-## AI policy
-
-We have nothing against the usage of LLMs in the project — in fact, we use them ourselves.
-We believe that AI can speed up development in a lot of meaningful ways and be a useful
-tool for learning new concepts. We have also found it particularly helpful for
-contributing to substantial codebases such as GPUI and librespot, where it has helped
-us quickly locate the relevant parts of the code.
-
-**However**, using AI cannot act as an excuse for failing to
-understand, review, and test the changes proposed. Furthermore, we expect communication
-with a real person, not a computer. This includes but is not limited to PR/issue text
-generation, comments in discussions, etc. A short summary of minor changes can be
-generated and does not need to be disclosed explicitly, but the reasoning and motivation
-behind a change must come from the contributor and reflect their own understanding.
-
-Note that PRs that fail to adhere to these requirements may be rejected without further notice.
-
-AI-assisted proofreading and translation of human-written text are permitted.
 
 ## Translations
 
@@ -259,21 +197,27 @@ AI-assisted proofreading and translation of human-written text are permitted.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1114/1114 | 100% |
-| Deutsch (`de`) | 1114/1114 | 100% |
-| Español (`es`) | 1114/1114 | 100% |
-| Français (`fr`) | 1114/1114 | 100% |
-| Italiano (`it`) | 1114/1114 | 100% |
-| Bahasa Indonesia (`id`) | 1114/1114 | 100% |
-| 日本語 (`ja`) | 1114/1114 | 100% |
-| Русский (`ru`) | 1114/1114 | 100% |
-| Українська (`uk`) | 1114/1114 | 100% |
-| Polski (`pl`) | 1114/1114 | 100% |
-| Čeština (`cs`) | 1114/1114 | 100% |
-| Português (Brasil) (`pt-BR`) | 1114/1114 | 100% |
-| 简体中文 (`zh-CN`) | 1114/1114 | 100% |
-| Türkçe (`tr`) | 1114/1114 | 100% |
-| Shqip (`sq`) | 1114/1114 | 100% |
+| English (`en-US`) | 1685/1685 | 100% |
+| Deutsch (`de`) | 1440/1685 | 85% |
+| Español (`es`) | 1478/1685 | 88% |
+| Català (`ca`) | 1447/1685 | 86% |
+| Français (`fr`) | 1414/1685 | 84% |
+| Italiano (`it`) | 1414/1685 | 84% |
+| Bahasa Indonesia (`id`) | 1599/1685 | 95% |
+| 日本語 (`ja`) | 1414/1685 | 84% |
+| 한국어 (`ko`) | 1684/1685 | 100% |
+| Русский (`ru`) | 1485/1685 | 88% |
+| Українська (`uk`) | 1433/1685 | 85% |
+| Polski (`pl`) | 1414/1685 | 84% |
+| Čeština (`cs`) | 1515/1685 | 90% |
+| Português (Brasil) (`pt-BR`) | 1414/1685 | 84% |
+| Português (Portugal) (`pt-PT`) | 1414/1685 | 84% |
+| 简体中文 (`zh-CN`) | 1414/1685 | 84% |
+| 繁體中文 (`zh-TW`) | 1684/1685 | 100% |
+| Türkçe (`tr`) | 1664/1685 | 99% |
+| Shqip (`sq`) | 1414/1685 | 84% |
+| Tiếng Việt (`vi`) | 1414/1685 | 84% |
+| فارسی (`fa`) | 1511/1685 | 90% |
 
 <!-- i18n:end -->
 
@@ -292,7 +236,6 @@ AI-assisted proofreading and translation of human-written text are permitted.
 Sonora is built with the help of some incredible open-source projects, including:
 
 - [Zed](https://github.com/zed-industries/zed) — a wonderful editor (~~ab~~)used by all core team members. Conveniently provides `gpui` — their native Rust rendering stack.
-- [librespot](https://github.com/librespot-org/librespot) — Spotify playback and library integration.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — certain YouTube ideas implemented in [ytmusic-rs](https://github.com/sonorahq/ytmusic-rs) :)
 
 ## Code signing policy
@@ -301,10 +244,14 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
 The Windows executable and installer are built by GitHub Actions from this repository and signed
-through SignPath.
+through SignPath. The macOS app and disk image are built the same way, signed with Sonora's
+Developer ID certificate and notarized by Apple.
 
 - Reviewers: members of sonorahq
 - Approvers: [@nolight132](https://github.com/nolight132)
+
+What Sonora sends over the network, and to whom, is described in the
+[privacy policy](docs/PRIVACY.md).
 
 ## License
 
@@ -313,14 +260,12 @@ Copyright (C) 2026 Sonora Contributors.
 Sonora is free software, released under the [GNU General Public License version
 3 or later](COPYING).
 
-Sonora is an unofficial client and is not affiliated with, endorsed by, or
-sponsored by Spotify AB.
+Sonora is an unofficial client.
 
-The binary also embeds the [Inter](https://github.com/rsms/inter) and
-[Pretendard Std](https://github.com/orioncactus/pretendard) typefaces (SIL Open
-Font License 1.1) and four interchangeable icon sets:
+The binary also embeds the [Inter](https://github.com/rsms/inter) typeface (SIL
+Open Font License 1.1) and four interchangeable icon sets:
 [Lucide](https://lucide.dev) (ISC), [Iconoir](https://iconoir.com) (MIT),
 [Remix Icon](https://remixicon.com) 4.8.0 (Apache 2.0) and the
 [Solar](https://www.figma.com/community/file/1166831539721848736) Linear set
 (CC BY 4.0, by 480 Design). Each pack keeps its licence beside its files in
-`assets/icons`. `THIRD-PARTY.md` lists every bundled dependency.
+`assets/icons`. [`docs/THIRD-PARTY.md`](docs/THIRD-PARTY.md) lists every bundled dependency.

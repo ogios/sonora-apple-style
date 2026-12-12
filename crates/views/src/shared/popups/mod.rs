@@ -1,5 +1,6 @@
 mod accounts;
 mod cookie;
+mod credentials;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use ui::{Input, Menu, Picker, Scrollbar, SelectNext, SelectPrevious, Submit};
 
 pub(crate) use accounts::AccountPicker;
 pub(crate) use cookie::CookiePrompt;
+pub(crate) use credentials::{Credentials, CredentialsPrompt};
 
 const SEARCH_HEIGHT: Pixels = px(320.);
 const SELECTED_LEAD: usize = 2;
@@ -79,15 +81,20 @@ impl SearchPopup {
             return;
         }
         match open {
-            true => {
-                self.place(selected, cx);
-                self.input.update(cx, |input, cx| input.focus(window, cx));
-            }
-            false => {
-                self.input.update(cx, |input, cx| input.set_text("", cx));
-                window.focus(&self.restore, cx);
-            }
+            true => self.place(selected, cx),
+            false => self.input.update(cx, |input, cx| input.set_text("", cx)),
         }
+        // Rendering can run after an earlier node claimed focus for this frame.
+        let popup = self.clone();
+        window.defer(cx, move |window, cx| {
+            if popup.open.get() != open {
+                return;
+            }
+            match open {
+                true => popup.input.update(cx, |input, cx| input.focus(window, cx)),
+                false => window.focus(&popup.restore, cx),
+            }
+        });
     }
 
     /// Moves the cursor to `selected` and scrolls it into view, for when the

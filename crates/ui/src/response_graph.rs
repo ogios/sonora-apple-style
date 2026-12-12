@@ -12,6 +12,8 @@ use crate::{ActiveTheme as _, Text, Theme};
 
 const HAIRLINE: Pixels = px(1.);
 const CURVE_STROKE: Pixels = px(2.);
+/// Caps the spectrum's join offset at four times the half width.
+const SPECTRUM_MITER_LIMIT: f32 = 4.;
 /// The width of a node's ring and of the level bar across a node whose gain is fixed.
 const RING: Pixels = px(2.);
 /// How far a selected or hovered node's halo reaches, as a multiple of the node's radius.
@@ -39,12 +41,6 @@ const LINES_PER_NOTCH: f32 = 1.;
 const LINES_PER_NOTCH: f32 = 3.;
 /// How far a held node must travel before it moves, so a click that selects it edits nothing.
 const DEADZONE: f32 = 3.;
-/// The curve coordinates that mark a path's triangle as wholly inside its shape.
-const INSIDE: (Point<f32>, Point<f32>, Point<f32>) = (
-    Point { x: 0., y: 1. },
-    Point { x: 0., y: 1. },
-    Point { x: 0., y: 1. },
-);
 const FREQUENCIES: [f32; 10] = [
     20., 50., 100., 200., 500., 1000., 2000., 5000., 10000., 20000.,
 ];
@@ -493,7 +489,6 @@ impl RenderOnce for ResponseGraph {
         let released = plot.clone();
         let removed = plot.clone();
         let hovering = plot.clone();
-        let scrolled = plot;
         let release = move |event: &MouseUpEvent, window: &mut Window, cx: &mut App| {
             released.moved(event.position, true, window, cx);
         };
@@ -567,9 +562,9 @@ impl RenderOnce for ResponseGraph {
                     }
                 })
                 .when(reshape, |this| {
-                    this.on_scroll_wheel(move |event, window, cx| {
-                        let hovered = scrolled.state.hovered.get();
-                        if let Some(node) = scrolled
+                    this.on_scroll(move |event, window, cx| {
+                        let hovered = plot.state.hovered.get();
+                        if let Some(node) = plot
                             .hit(event.position)
                             .filter(|node| hovered == Some(node.id))
                         {
@@ -577,7 +572,7 @@ impl RenderOnce for ResponseGraph {
                                 ScrollDelta::Lines(delta) => delta.y / LINES_PER_NOTCH,
                                 ScrollDelta::Pixels(delta) => delta.y / theme.metrics.control,
                             };
-                            scrolled.emit(GraphEdit::Width { id: node.id, steps }, window, cx);
+                            plot.emit(GraphEdit::Width { id: node.id, steps }, window, cx);
                             cx.stop_propagation();
                         }
                     })
@@ -668,7 +663,7 @@ fn paint_plot(
         .grabbed
         .get()
         .map(|grab| grab.id)
-        .or(plot.state.hovered.get());
+        .or_else(|| plot.state.hovered.get());
     for node in plot
         .nodes
         .iter()
@@ -725,8 +720,8 @@ fn paint_grid(
             theme.border.opacity(GRID_FAINT),
         ));
         let label = match hz >= 1000. {
-            true => t!("response-graph-khz", value = hz / 1000.),
-            false => t!("response-graph-hz", value = hz),
+            true => t!("unit-khz", value = hz / 1000.),
+            false => t!("unit-hz", value = hz),
         };
         text(
             label,
@@ -760,7 +755,7 @@ fn paint_grid(
             continue;
         }
         text(
-            t!("response-graph-db", value = db),
+            t!("unit-db", value = db),
             point(bounds.left() - pad, y - theme.text(Text::Tiny) / 2.),
             1.,
             theme.muted_foreground.opacity(LABEL),
@@ -926,11 +921,8 @@ fn readout(
     let hz = node.position.frequency_hz;
     let frequency = match hz >= 1000. {
         // Rounded in f64, because an f32 hundredth widens to a long tail of digits in Fluent.
-        true => t!(
-            "response-graph-khz",
-            value = f64::from((hz / 10.).round()) / 100.
-        ),
-        false => t!("response-graph-hz", value = hz.round()),
+        true => t!("unit-khz", value = f64::from((hz / 10.).round()) / 100.),
+        false => t!("unit-hz", value = hz.round()),
     };
     // A tenth of a decibel, rounded in f64 for the same reason, and the sign left to Fluent.
     let gain = (f64::from(node.readout_db) * 10.).round() / 10.;
@@ -1065,36 +1057,62 @@ fn shape(label: SharedString, color: Hsla, window: &mut Window, cx: &App) -> Sha
     window.text_system().shape_line(label, size, &[run], None)
 }
 
-/// The area between `points`, which run left to right, and the level `floor` below them, as two
-/// triangles a span. That is all such a shape needs, so it is built directly rather than
-/// tessellated, which the spectrum would pay for every frame.
-fn area_under(points: &[Point<Pixels>], floor: Pixels) -> Option<Path<Pixels>> {
-    let first = points.first()?;
-    let mut path = Path::new(point(first.x, floor));
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        path.push_triangle((point(a.x, floor), a, b), INSIDE);
-        path.push_triangle((point(a.x, floor), b, point(b.x, floor)), INSIDE);
+/// The area between `points`, which run left to right, and the level `floor` below them.
+fn area_under(points: &[Point<Pixels>], floor: Pixels) -> Option<Path> {
+    let (first, last) = (points.first()?, points.last()?);
+    let mut path = PathBuilder::fill();
+    path.move_to(point(first.x, floor));
+    for sample in points {
+        path.line_to(*sample);
     }
-    Some(path)
+    path.line_to(point(last.x, floor));
+    path.close();
+    path.build().ok()
 }
 
-/// The polyline through `points` as a band `width` wide, two triangles a segment with no joins,
-/// which a hairline has no use for. It is built directly for the same reason as `area_under`.
-fn band(points: &[Point<Pixels>], width: Pixels) -> Option<Path<Pixels>> {
-    let first = points.first()?;
-    let mut path = Path::new(*first);
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let (dx, dy) = ((b.x - a.x) / px(1.), (b.y - a.y) / px(1.));
-        let length = dx.hypot(dy);
-        if length == 0. {
-            continue;
-        }
-        let half = width / 2. / length;
-        let normal = point(half * -dy, half * dx);
-        path.push_triangle((a + normal, a - normal, b + normal), INSIDE);
-        path.push_triangle((b + normal, a - normal, b - normal), INSIDE);
+/// Fills one outline around the polyline. At each bend the edges meet at a miter, capped to keep
+/// sharp turns from drawing long spikes.
+fn band(points: &[Point<Pixels>], width: Pixels) -> Option<Path> {
+    if points.len() < 2 {
+        return None;
     }
-    Some(path)
+    let normals: Vec<_> = points
+        .windows(2)
+        .map(|pair| unit_normal(pair[0], pair[1]))
+        .collect();
+    let half = width / 2.;
+    let edge = |index: usize, side: f32| {
+        let before = index.checked_sub(1).and_then(|before| normals[before]);
+        let after = normals.get(index).copied().flatten();
+        let (x, y) = match (before, after) {
+            (Some(a), Some(b)) => ((a.0 + b.0) / 2., (a.1 + b.1) / 2.),
+            (Some(normal), None) | (None, Some(normal)) => normal,
+            (None, None) => (0., 0.),
+        };
+        let length = x.hypot(y);
+        // The mean normal's projection onto either segment normal is its squared length.
+        let projection = length * length;
+        let reach = half * side
+            / projection
+                .max(length / SPECTRUM_MITER_LIMIT)
+                .max(f32::EPSILON);
+        point(points[index].x + reach * x, points[index].y + reach * y)
+    };
+    let mut path = PathBuilder::fill();
+    path.move_to(edge(0, 1.));
+    for index in 1..points.len() {
+        path.line_to(edge(index, 1.));
+    }
+    for index in (0..points.len()).rev() {
+        path.line_to(edge(index, -1.));
+    }
+    path.close();
+    path.build().ok()
+}
+
+/// The unit normal of the segment from `a` to `b`, or none when the two coincide.
+fn unit_normal(a: Point<Pixels>, b: Point<Pixels>) -> Option<(f32, f32)> {
+    let (dx, dy) = ((b.x - a.x) / px(1.), (b.y - a.y) / px(1.));
+    let length = dx.hypot(dy);
+    (length > 0.).then(|| (-dy / length, dx / length))
 }

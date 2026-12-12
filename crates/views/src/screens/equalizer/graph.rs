@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
+use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, EventEmitter, Pixels, Render, Task, Window};
+use gpui::{App, Context, Entity, EventEmitter, Pixels, Render, Task, Window, div};
 use i18n::t;
 use music::Level;
 use music::equalizer::{
@@ -479,17 +480,32 @@ impl Render for EqualizerGraph {
         let axes = ResponseAxes::new(low as f32..=high as f32, -span..=span)
             .expect("the graph's axes are valid");
 
-        ResponseGraph::new(&self.graph.state, axes)
+        let filters = curve.filters().len();
+
+        // The plot draws on a canvas that screen readers cannot see into, so its box stands in
+        // as one image that says how many filters shape the sound and where the preamp sits.
+        div()
+            .id("equalizer-graph")
+            .role(Role::Image)
+            .aria_label(t!("equalizer-graph"))
+            .aria_description(t!(
+                "equalizer-graph-detail",
+                count = filters,
+                db = figure(preamp, 1)
+            ))
             .size_full()
-            .response(points)
-            .nodes(nodes)
-            .reference(
-                preamp as f32,
-                t!("equalizer-graph-preamp", db = figure(preamp, 1)),
+            .child(
+                ResponseGraph::new(&self.graph.state, axes)
+                    .size_full()
+                    .response(points)
+                    .nodes(nodes)
+                    .reference(preamp as f32, t!("unit-db", value = figure(preamp, 1)))
+                    .bypassed(!on)
+                    .reshape(advanced)
+                    .on_edit(
+                        cx.listener(|this, edit: &GraphEdit, _, cx| this.graph_edit(edit, cx)),
+                    ),
             )
-            .bypassed(!on)
-            .reshape(advanced)
-            .on_edit(cx.listener(|this, edit: &GraphEdit, _, cx| this.graph_edit(edit, cx)))
     }
 }
 
@@ -518,7 +534,6 @@ impl EqualizerSpectrum {
                 this.from = this.shown(cx);
                 this.arrived = Instant::now();
                 this.levels = levels.to_vec();
-                this.frame = None;
                 cx.notify();
             }
         })
@@ -533,18 +548,30 @@ impl EqualizerSpectrum {
         }
     }
 
-    /// Redraws once the current `SPECTRUM_FRAME` is over, unless a redraw is due already.
+    /// Redraws once the current `SPECTRUM_FRAME` is over, unless a redraw is due already. A read
+    /// that arrives meanwhile draws the spectrum itself, so the wait then runs on from that read
+    /// rather than being dropped and started again on every one.
     fn redraw(&mut self, cx: &mut Context<Self>) {
         if self.frame.is_some() {
             return;
         }
         self.frame = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SPECTRUM_FRAME).await;
-            this.update(cx, |this, cx| {
-                this.frame = None;
-                cx.notify();
-            })
-            .ok();
+            let mut wait = SPECTRUM_FRAME;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let left = this.update(cx, |this, cx| {
+                    let left = SPECTRUM_FRAME.saturating_sub(this.arrived.elapsed());
+                    if left.is_zero() {
+                        this.frame = None;
+                        cx.notify();
+                    }
+                    left
+                });
+                match left {
+                    Ok(left) if !left.is_zero() => wait = left,
+                    _ => return,
+                }
+            }
         }));
     }
 
@@ -553,9 +580,7 @@ impl EqualizerSpectrum {
     fn glided(&self, cx: &App) -> f32 {
         match cx.reduce_motion() {
             true => 1.,
-            false => {
-                ease_out_cubic(self.arrived.elapsed().as_secs_f32() / SPECTRUM_GLIDE.as_secs_f32())
-            }
+            false => (self.arrived.elapsed().as_secs_f32() / SPECTRUM_GLIDE.as_secs_f32()).min(1.),
         }
     }
 

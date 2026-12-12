@@ -7,10 +7,15 @@ license.workspace = true
 [features]
 # the gpui frame overlay and repaint wash, off in normal builds
 profiler = ["gpui/profiler"]
-bundled-sqlite = ["state/bundled-sqlite"]
+# patch running debug builds from `dx serve --hot-patch`, see .github/CONTRIBUTING.md
+hot-reload = ["gpui/hot-reload"]
+# compile the Metal shaders at launch, so a build needs no Xcode, as the Nix package on macOS does
+runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
+cli.workspace = true
 dirs.workspace = true
 env_logger.workspace = true
 futures.workspace = true
@@ -20,6 +25,18 @@ gpui_platform.workspace = true
 i18n.workspace = true
 icons.workspace = true
 music = { workspace = true, features = ["widevine"] }
+netease.workspace = true
+apple.workspace = true
+deezer.workspace = true
+jellyfin.workspace = true
+local.workspace = true
+lyric-sources.workspace = true
+plex.workspace = true
+soundcloud.workspace = true
+spotify.workspace = true
+subsonic.workspace = true
+tidal.workspace = true
+youtube.workspace = true
 state.workspace = true
 storage.workspace = true
 input.workspace = true
@@ -30,6 +47,7 @@ webview.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 interprocess.workspace = true
 image.workspace = true
@@ -37,6 +55,8 @@ image.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 ksni.workspace = true
+raw-window-handle.workspace = true
+x11rb.workspace = true
 zbus.workspace = true
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
@@ -47,30 +67,38 @@ block2.workspace = true
 libc.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
-  "block2",
-  "NSEvent",
-  "NSToolbar",
-  "NSView",
-  "NSWindow",
+    "block2",
+    "NSEvent",
+    "NSImage",
+    "NSImageRep",
+    "NSToolbar",
+    "NSView",
+    "NSWindow",
 ] }
-objc2-foundation = { workspace = true, features = ["NSString"] }
+objc2-foundation = { workspace = true, features = [
+    "NSBundle",
+    "NSData",
+    "NSGeometry",
+    "NSString",
+] }
 raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle.workspace = true
 resvg.workspace = true
-state = { workspace = true, features = ["bundled-sqlite"] }
 widestring.workspace = true
 windows.workspace = true
 windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_Security_Authorization",
-  "Win32_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_Threading",
 ] }
 
 [build-dependencies]
 embed.workspace = true
-
-[target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
+
+[lints]
+workspace = true

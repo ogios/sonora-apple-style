@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     App, ClickEvent, Entity, FontStyle, HighlightStyle, Pixels, SharedString, StyledText, Window,
@@ -8,7 +9,7 @@ use gpui::{
 };
 use i18n::t;
 use router::{Destination, navigate};
-use ui::{ActiveTheme as _, Artwork, Button, Modal, Scrollbar, Scroller, eyebrow, heading};
+use ui::{ActiveTheme as _, Artwork, Button, Glowing as _, Label, Modal, Scrollbar, Scroller};
 
 use crate::shared::effects;
 
@@ -60,11 +61,22 @@ impl AboutArtist {
 }
 
 impl RenderOnce for AboutArtist {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
+        let pressable = self.on_open.is_some();
+        let name = self.name.clone();
+        let about = blurb(self.biography);
 
         div()
             .id(self.id)
+            // The card opens the artist only when it has somewhere to open, so it
+            // reads as a button only then and as a named group otherwise.
+            .role(match pressable {
+                true => Role::Button,
+                false => Role::Group,
+            })
+            .aria_label(name)
+            .aria_description(about.clone())
             .flex()
             .items_center()
             .gap_5()
@@ -74,7 +86,7 @@ impl RenderOnce for AboutArtist {
             .border_color(theme.border)
             .when_some(self.on_open, |this, open| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(theme.secondary))
+                    .glow(theme.secondary, window, cx)
                     .on_click(move |event, window, cx| open(event, window, cx))
             })
             .child(Artwork::new(self.cover).size(PORTRAIT).circle())
@@ -85,8 +97,8 @@ impl RenderOnce for AboutArtist {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(eyebrow(t!("artist-about"), cx))
-                    .child(heading(self.name, cx).min_w_0().truncate())
+                    .child(Label::new(t!("artist-about")).eyebrow())
+                    .child(Label::new(self.name).title().min_w_0().truncate())
                     .child(
                         div()
                             .min_w_0()
@@ -94,7 +106,7 @@ impl RenderOnce for AboutArtist {
                             .line_clamp(LINES)
                             .text_ellipsis()
                             .text_color(theme.muted_foreground)
-                            .child(blurb(self.biography)),
+                            .child(about),
                     ),
             )
     }
@@ -131,19 +143,28 @@ pub(crate) fn about_modal(
                                 .child(bio_text(&biography)),
                         )
                         .child(
-                            div().absolute().inset_0().child(
-                                Scroller::new("artist-about-bio", bar)
-                                    .when(overflows, |this| this.pb(tail))
-                                    .when(overflows && effects(), |this| {
-                                        this.fade_edges(px(0.), FADE)
-                                    })
-                                    .child(bio_text(&biography)),
-                            ),
+                            div()
+                                .id("artist-about-bio-text")
+                                .role(Role::Paragraph)
+                                .aria_label(rich(&biography).0)
+                                .absolute()
+                                .inset_0()
+                                .child(
+                                    Scroller::new("artist-about-bio", bar)
+                                        .when(overflows, |this| this.pb(tail))
+                                        .when(overflows && effects(), |this| {
+                                            this.fade_edges(px(0.), FADE)
+                                        })
+                                        .child(bio_text(&biography)),
+                                ),
                         ),
                 )
             }
             None => modal.child(
                 div()
+                    .id("artist-about-bio-text")
+                    .role(Role::Paragraph)
+                    .aria_label(t!("artist-about-fallback"))
                     .text_color(theme.muted_foreground)
                     .child(t!("artist-about-fallback")),
             ),
@@ -167,9 +188,9 @@ fn blurb(biography: Option<String>) -> SharedString {
         .unwrap_or_else(|| t!("artist-about-fallback"))
 }
 
-/// Apple's biographies mark titles with `<i>` italics. Strips the tags and returns the plain
-/// text with the byte ranges to draw slanted, for `bio_text`. A tag without its partner, or
-/// one this does not know, is dropped rather than shown.
+/// Apple's biographies mark titles with `<i>` italics, in either case. Strips the tags and
+/// returns the plain text with the byte ranges to draw slanted, for `bio_text`. A tag without
+/// its partner, or one this does not know, is dropped rather than shown.
 fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
     let mut plain = String::with_capacity(biography.len());
     let mut italics = Vec::new();
@@ -183,8 +204,8 @@ fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
             break;
         };
         match &after[..=end] {
-            "<i>" => open = Some(plain.len()),
-            "</i>" => {
+            "<i>" | "<I>" => open = Some(plain.len()),
+            "</i>" | "</I>" => {
                 if let Some(start) = open.take()
                     && start < plain.len()
                 {

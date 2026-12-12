@@ -1,5 +1,14 @@
 {
-  description = "Sonora - a native music streaming client";
+  description = "A native, familiar music streaming client";
+
+  # CI builds the `stable` and `nightly` branches and every push to main for Linux and Apple
+  # silicon macOS and pushes the result here, so the package downloads instead of compiling.
+  nixConfig = {
+    extra-substituters = [ "https://sonora.cachix.org" ];
+    extra-trusted-public-keys = [
+      "sonora.cachix.org-1:qbPeDsvZPbwUWHpQS5Oe0bjz5oHAVscHem+MCzwrc9Q="
+    ];
+  };
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -7,6 +16,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -14,6 +24,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      crane,
       ...
     }:
     let
@@ -32,23 +43,64 @@
           fn pkgs
         );
 
-      release = {
-        version = "0.44.1";
-        assets = {
-          x86_64-linux = {
-            target = "x86_64-unknown-linux-gnu";
-            hash = "sha256-b1EylyVWVPmX8ANyHHBglJ9C0ys1YmrPyKa2HKWCSTc=";
-          };
-          aarch64-linux = {
-            target = "aarch64-unknown-linux-gnu";
-            hash = "sha256-iRVNo1d/lyXWrL5KrUF7CYbKz0Tx29pCGAu98e4zIY0=";
-          };
-          aarch64-darwin = {
-            target = "macos";
-            hash = "sha256-SC6z2O8uIdm60Gz0mmlWMdDg58h6ww/3P2bqh8FQuUE=";
-          };
+      # Soloist needs the Nix loader and audio libraries in both builds.
+      soloistRuntime =
+        pkgs:
+        lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          SONORA_SOLOIST_LAUNCHER = pkgs.writeShellScript "sonora-soloist" ''
+            # Supply client.conf for Soloist's preflight when there are no host overrides.
+            if [[ $HOME && ! -v PIPEWIRE_CONFIG_DIR && ! -v PIPEWIRE_CONFIG_PREFIX && ! -v PIPEWIRE_CONFIG_NAME ]]; then
+              for config in "''${XDG_CONFIG_HOME:-$HOME/.config}"/pipewire/{client.conf,client.conf.d/*.conf} \
+                "$HOME"/.config/pipewire/{client.conf,client.conf.d/*.conf} \
+                /{etc,usr/share}/pipewire/{client.conf,client.conf.d/*.conf}; do
+                [[ -r $config ]] && break
+              done
+              [[ -r $config ]] || export PIPEWIRE_CONFIG_DIR=${pkgs.pipewire}/share/pipewire
+            fi
+            exec ${pkgs.stdenv.cc.bintools.dynamicLinker} \
+              --library-path ${
+                lib.makeLibraryPath [
+                  pkgs.stdenv.cc.cc.lib
+                  pkgs.pipewire
+                  pkgs.libpulseaudio
+                ]
+              } "$@"
+          '';
         };
-      };
+
+      # Copies only what cargo reads out of a source tree. The result depends on file contents
+      # alone, so a commit that touches only docs, CI or this file keeps the cached build.
+      cargoSource =
+        root:
+        builtins.path {
+          name = "source";
+          path = root;
+          filter =
+            path: _:
+            let
+              relative = lib.removePrefix "${toString root}/" path;
+            in
+            builtins.elem (lib.head (lib.splitString "/" relative)) [
+              ".cargo"
+              "Cargo.toml"
+              "Cargo.lock"
+              "crates"
+              "vendor"
+              "assets"
+              "COPYING"
+            ]
+            || builtins.elem relative [
+              "docs"
+              "docs/THIRD-PARTY.md"
+            ];
+        };
+
+      # The nightly's version. Only the commit the nightly workflow puts on the `nightly` branch
+      # carries this file, and its presence makes the package a nightly build.
+      nightly = lib.optionalAttrs (builtins.pathExists ./packaging/nix/nightly.json) (
+        lib.importJSON ./packaging/nix/nightly.json
+      );
+      toolchainChannel = (lib.importTOML ./rust-toolchain.toml).toolchain.channel;
     in
     {
       packages = forEachSystem (
@@ -69,14 +121,14 @@
                 freetype
                 alsa-lib
                 dbus
-                sqlite
                 webkitgtk_4_1
                 glib-networking
               ]
             else
               [ ];
 
-          asset = release.assets.${pkgs.stdenv.hostPlatform.system};
+          inherit (pkgs.stdenv.hostPlatform) system;
+          rustToolchain = pkgs.rust-bin.stable.${toolchainChannel}.minimal;
 
           # WebKit plays a page's media through GStreamer and aborts its web process when no
           # audio sink element exists. The Nix webkitgtk closure carries only core and base, and
@@ -90,6 +142,19 @@
             ]
           );
 
+          # WebKit reads its font settings from org.gnome.desktop.interface, and a session without
+          # GNOME lists no schema for it. The defaults it falls back on mismeasure text, which on
+          # Google's sign-in page collapsed the whole layout into one narrow column.
+          gsettingsSchemas = lib.concatMapStringsSep ":" (
+            package: "${package}/share/gsettings-schemas/${package.name}"
+          ) (
+            with pkgs;
+            [
+              gsettings-desktop-schemas
+              gtk3
+            ]
+          );
+
           alsaPluginDirectory = pkgs.symlinkJoin {
             name = "sonora-alsa-plugins";
             paths = [
@@ -100,19 +165,11 @@
 
           # The source build uses the toolchain the devShell and CI pin, not whatever rustc
           # nixpkgs carries that day.
-          rustPlatform =
-            let
-              toolchain =
-                pkgs.rust-bin.stable.${(lib.importTOML ./rust-toolchain.toml).toolchain.channel}.minimal;
-            in
-            pkgs.makeRustPlatform {
-              cargo = toolchain;
-              rustc = toolchain;
-            };
+          craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
 
-          # Points the Linux binary at its runtime libraries and environment. Both packages run
-          # it, since webkitgtk and the GPU and audio stacks are opened with dlopen and never
-          # show up as link-time dependencies.
+          # Points the Linux binary at its runtime libraries and environment, since webkitgtk and
+          # the GPU and audio stacks are opened with dlopen and never show up as link-time
+          # dependencies.
           linuxFixup = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             patchelf \
               --set-interpreter "${pkgs.stdenv.cc.bintools.dynamicLinker}" \
@@ -121,23 +178,49 @@
             wrapProgram "$out/bin/sonora" \
               --set ALSA_PLUGIN_DIR ${alsaPluginDirectory} \
               --prefix GIO_EXTRA_MODULES : ${pkgs.glib-networking}/lib/gio/modules \
-              --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${gstPluginPath}
+              --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${gstPluginPath} \
+              --prefix XDG_DATA_DIRS : ${gsettingsSchemas}
           '';
 
-          sonora-src = rustPlatform.buildRustPackage (final: {
-            pname = "sonora";
-            inherit ((lib.importTOML (final.src + /Cargo.toml)).workspace.package) version;
+          src = cargoSource ./.;
+          cargoVersion = (lib.importTOML "${src}/Cargo.toml").workspace.package.version;
 
-            src = ./.;
-            cargoLock = {
-              lockFile = final.src + /Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
-            cargoBuildFlags = [
-              "--package"
-              "sonora"
-            ];
+          # gpui_platform_apple's build script reads gpui's sources from `../gpui`, but a vendored git
+          # crate sits in `<name>-<version>`, so on macOS the path is pointed at the vendored gpui
+          # instead.
+          cargoVendorDir = craneLib.vendorCargoDeps {
+            inherit src;
+            overrideVendorGitCheckout =
+              packages: drv:
+              let
+                gpui = lib.findFirst (package: package.name == "gpui") null packages;
+              in
+              if pkgs.stdenv.hostPlatform.isDarwin && gpui != null then
+                drv.overrideAttrs (_: {
+                  postPatch = ''
+                    substituteInPlace crates/gpui_platform_apple/build.rs \
+                      --replace-fail '"../gpui"' '"../gpui-${gpui.version}"'
+                  '';
+                })
+              else
+                drv;
+          };
+
+          # What both the dependency build and the app build need to compile. Nothing in here may
+          # depend on the app's own code or version, or every commit would rebuild the
+          # dependencies too.
+          commonArgs = {
+            inherit src;
+            inherit cargoVendorDir;
+            pname = "sonora";
+            version = cargoVersion;
+            strictDeps = true;
             doCheck = false;
+            # The Nix Apple SDK has no Metal compiler, so on macOS gpui compiles its shaders at launch
+            # instead of reaching for Xcode at build time.
+            cargoExtraArgs =
+              "--locked --package sonora"
+              + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin " --features runtime-shaders";
 
             nativeBuildInputs =
               with pkgs;
@@ -146,28 +229,11 @@
                 pkg-config
                 (lib.optionals stdenv.hostPlatform.isLinux [
                   makeWrapper
-                  mold
-                ])
-                (lib.optionals stdenv.hostPlatform.isDarwin [
-                  (
-                    let
-                      pkgs' = import nixpkgs {
-                        inherit (stdenv.hostPlatform) system;
-                        config.allowUnfree = true;
-                      };
-                    in
-                    runCommandLocal "metal-shader-compiler" { } ''
-                      mkdir -p "$out/bin"
-                      ln -s ${pkgs'.darwin.xcode}/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/metal "$out/bin/metal"
-                      ln -s ${pkgs'.darwin.xcode}/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/metallib "$out/bin/metallib"
-                    ''
-                  )
                 ])
               ];
             buildInputs =
               with pkgs;
               lib.flatten [
-                sqlite
                 (lib.optionals stdenv.hostPlatform.isLinux [
                   dbus
                   fontconfig
@@ -188,147 +254,116 @@
                   (darwinMinVersionHook "10.15")
                 ])
               ];
-
-            installPhase = ''
-              runHook preInstall
-
-              install -Dm755 "target/${pkgs.stdenv.hostPlatform.rust.cargoShortTarget}/$cargoBuildType/sonora" "$out/bin/sonora"
-              ${
-                if pkgs.stdenv.hostPlatform.isDarwin then
-                  ''
-                    install -Dm755 "target/${pkgs.stdenv.hostPlatform.rust.cargoShortTarget}/$cargoBuildType/sonora" "$out/Applications/Sonora.app/Contents/MacOS/sonora"
-                    install -Dm444 "$src/assets/macos/sonora.icns" \
-                      "$out/Applications/Sonora.app/Contents/Resources/sonora.icns"
-
-                    sed \
-                      "s/@VERSION@/$version/g" \
-                      "$src/assets/macos/Info.plist" \
-                      > "$out/Applications/Sonora.app/Contents/Info.plist"
-
-                    LICENSE_DIR="$out/Applications/Sonora.app/Contents/Resources"
-                  ''
-                else
-                  ''
-                    install -Dm444 "$src/assets/linux/sonora.desktop" \
-                      "$out/share/applications/sonora.desktop"
-                    install -Dm444 "$src/assets/linux/sonora.svg" \
-                      "$out/share/icons/hicolor/scalable/apps/sonora.svg"
-                    for icon in "$src"/assets/linux/icons/hicolor/*/apps/sonora.png; do
-                      size="$(basename "$(dirname "$(dirname "$icon")")")"
-                      install -Dm444 "$icon" \
-                        "$out/share/icons/hicolor/$size/apps/sonora.png"
-                    done
-
-                    LICENSE_DIR="$out/share/licenses/sonora"
-                  ''
-              }
-              install -Dm444 "$src/COPYING" "$LICENSE_DIR/LICENSE"
-              install -Dm444 "$src/THIRD-PARTY.md" "$LICENSE_DIR/THIRD-PARTY.md"
-              install -Dm444 "$src/assets/fonts/LICENSE.txt" \
-                "$LICENSE_DIR/sonora/LICENSE.Inter"
-              for licence in "$src/assets/icons"/*/LICENSE; do
-                pack="$(basename "$(dirname "$licence")")"
-                install -Dm444 "$licence" \
-                  "$LICENSE_DIR/icons/LICENSE.$pack"
-              done
-              install -Dm444 "$src/assets/icons/LICENSE" \
-                "$LICENSE_DIR/icons/LICENSE"
-
-              runHook postInstall
-            '';
-
-            postFixup = linuxFixup;
-
-            inherit (sonora-bin) meta;
-          });
-
-          sonora-bin = pkgs.stdenv.mkDerivation {
-            pname = "sonora-bin";
-            inherit (release) version;
-
-            src = pkgs.fetchurl {
-              url = "https://github.com/sonorahq/sonora/releases/download/v${release.version}/sonora-v${release.version}-${asset.target}${
-                if pkgs.stdenv.hostPlatform.isDarwin then ".dmg" else ""
-              }";
-              inherit (asset) hash;
-            };
-
-            dontUnpack = true;
-            dontStrip = true;
-
-            nativeBuildInputs =
-              lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.makeWrapper ]
-              ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-                pkgs.makeBinaryWrapper
-                pkgs.undmg
-              ];
-
-            installPhase =
-              if pkgs.stdenv.hostPlatform.isLinux then
-                ''
-                  runHook preInstall
-                  install -Dm755 "$src" "$out/bin/sonora"
-                  install -Dm444 ${./assets/linux/sonora.desktop} \
-                    "$out/share/applications/sonora.desktop"
-                  install -Dm444 ${./assets/linux/sonora.svg} \
-                    "$out/share/icons/hicolor/scalable/apps/sonora.svg"
-                  for icon in ${./assets/linux/icons}/hicolor/*/apps/sonora.png; do
-                    size="$(basename "$(dirname "$(dirname "$icon")")")"
-                    install -Dm444 "$icon" \
-                      "$out/share/icons/hicolor/$size/apps/sonora.png"
-                  done
-                  install -Dm444 ${./COPYING} "$out/share/licenses/sonora/LICENSE"
-                  install -Dm444 ${./THIRD-PARTY.md} "$out/share/licenses/sonora/THIRD-PARTY.md"
-                  install -Dm444 ${./assets/fonts/LICENSE.txt} \
-                    "$out/share/licenses/sonora/LICENSE.Inter"
-                  for licence in ${./assets/icons}/*/LICENSE; do
-                    pack="$(basename "$(dirname "$licence")")"
-                    install -Dm444 "$licence" \
-                      "$out/share/licenses/sonora/icons/LICENSE.$pack"
-                  done
-                  install -Dm444 ${./assets/icons/LICENSE} \
-                    "$out/share/licenses/sonora/icons/LICENSE"
-                  runHook postInstall
-                ''
-              else
-                ''
-                  runHook preInstall
-                  mnt="$(mktemp -d)"
-                  /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$src"
-                  mkdir -p "$out/Applications" "$out/bin"
-                  cp -R "$mnt/Sonora.app" "$out/Applications/Sonora.app"
-                  /usr/bin/hdiutil detach "$mnt"
-                  makeBinaryWrapper \
-                    "$out/Applications/Sonora.app/Contents/MacOS/sonora" \
-                    "$out/bin/sonora"
-                  runHook postInstall
-                '';
-
-            postFixup = linuxFixup;
-
-            meta = {
-              description = "A native music streaming client, built with Rust and GPUI";
-              mainProgram = "sonora";
-              license = with lib.licenses; [
-                gpl3Plus
-                ofl
-                isc
-              ];
-              platforms = lib.platforms.linux ++ lib.platforms.darwin;
-            };
           };
+
+          # Every dependency, compiled once per Cargo.lock and pushed to the cache on its own, so a
+          # commit that only changes the app compiles just the workspace. Only the build runs: a
+          # `cargo check` pass would be thrown away, since nothing here runs clippy.
+          cargoArtifacts = craneLib.buildDepsOnly (
+            commonArgs
+            // {
+              buildPhaseCargoCommand = "cargoWithProfile build ${commonArgs.cargoExtraArgs}";
+            }
+          );
+
+          # Compiles the checked-out tree. On the `nightly` branch it takes the nightly's version, commit
+          # and update channel, which the app reads at compile time.
+          sonora = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              version = nightly.version or cargoVersion;
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.installShellFiles ];
+
+              env =
+                soloistRuntime pkgs
+                // lib.optionalAttrs (nightly ? version) {
+                  SONORA_VERSION = nightly.version;
+                  SONORA_CHANNEL = "nightly";
+                }
+                // lib.optionalAttrs (nightly ? commit) {
+                  SONORA_COMMIT = nightly.commit;
+                };
+
+              installPhase = ''
+                runHook preInstall
+
+                install -Dm755 target/release/sonora "$out/bin/sonora"
+                ${
+                  if pkgs.stdenv.hostPlatform.isDarwin then
+                    ''
+                      install -Dm755 target/release/sonora "$out/Applications/Sonora.app/Contents/MacOS/sonora"
+                      install -Dm444 "$src/assets/macos/sonora.icns" \
+                        "$out/Applications/Sonora.app/Contents/Resources/sonora.icns"
+                      install -Dm444 "$src/assets/macos/Assets.car" \
+                        "$out/Applications/Sonora.app/Contents/Resources/Assets.car"
+
+                      sed \
+                        "s/@VERSION@/$version/g" \
+                        "$src/assets/macos/Info.plist" \
+                        > "$out/Applications/Sonora.app/Contents/Info.plist"
+
+                      LICENSE_DIR="$out/Applications/Sonora.app/Contents/Resources"
+                    ''
+                  else
+                    ''
+                      install -Dm444 "$src/assets/linux/sonora.desktop" \
+                        "$out/share/applications/sonora.desktop"
+                      install -Dm444 "$src/assets/linux/sonora.svg" \
+                        "$out/share/icons/hicolor/scalable/apps/sonora.svg"
+                      for icon in "$src"/assets/linux/icons/hicolor/*/apps/sonora.png; do
+                        size="$(basename "$(dirname "$(dirname "$icon")")")"
+                        install -Dm444 "$icon" \
+                          "$out/share/icons/hicolor/$size/apps/sonora.png"
+                      done
+
+                      LICENSE_DIR="$out/share/licenses/sonora"
+                    ''
+                }
+                install -Dm444 "$src/COPYING" "$LICENSE_DIR/LICENSE"
+                install -Dm444 "$src/docs/THIRD-PARTY.md" "$LICENSE_DIR/THIRD-PARTY.md"
+                install -Dm444 "$src/assets/fonts/LICENSE.txt" \
+                  "$LICENSE_DIR/sonora/LICENSE.Inter"
+                for licence in "$src/assets/icons"/*/LICENSE; do
+                  pack="$(basename "$(dirname "$licence")")"
+                  install -Dm444 "$licence" \
+                    "$LICENSE_DIR/icons/LICENSE.$pack"
+                done
+                install -Dm444 "$src/assets/icons/LICENSE" \
+                  "$LICENSE_DIR/icons/LICENSE"
+
+                ${lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+                  installShellCompletion --cmd sonora \
+                    --bash <("$out/bin/sonora" completions bash) \
+                    --zsh <("$out/bin/sonora" completions zsh) \
+                    --fish <("$out/bin/sonora" completions fish)
+                ''}
+                runHook postInstall
+              '';
+
+              postFixup = linuxFixup;
+
+              inherit meta;
+            }
+          );
+
+          meta = {
+            description = "A native, familiar music streaming client";
+            mainProgram = "sonora";
+            license = with lib.licenses; [
+              gpl3Plus
+              ofl
+              isc
+            ];
+            platforms = lib.platforms.linux ++ lib.platforms.darwin;
+          };
+
         in
-        # `default` and `sonora` resolve to the release binary wherever one is published and to
-        # the source build elsewhere. `sonora-src` and `sonora-bin` always mean one or the other.
+        # The flake ref picks the channel: `github:sonorahq/sonora/stable` is the latest release,
+        # `github:sonorahq/sonora/nightly` the nightly and `github:sonorahq/sonora` main.
         {
-          inherit sonora-src;
-          sonora = sonora-src;
-          default = sonora-src;
-        }
-        // lib.optionalAttrs (builtins.hasAttr pkgs.stdenv.hostPlatform.system release.assets) {
-          inherit sonora-bin;
-          sonora = sonora-bin;
-          default = sonora-bin;
+          inherit sonora;
+          default = sonora;
         }
       );
 
@@ -351,7 +386,6 @@
                 freetype
                 alsa-lib
                 dbus
-                sqlite
                 openssl
                 webkitgtk_4_1
                 glib-networking
@@ -368,16 +402,17 @@
         in
         {
           default = pkgs.mkShell {
-            nativeBuildInputs =
-              (with pkgs; [
-                pkg-config
-                cmake
-                rustToolchain
-                sccache
-              ])
-              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
+            nativeBuildInputs = with pkgs; [
+              pkg-config
+              cmake
+              rustToolchain
+              sccache
+              dioxus-cli
+            ];
 
             buildInputs = runtimeLibraries;
+
+            env = soloistRuntime pkgs;
 
             LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibraries;
 
@@ -415,12 +450,12 @@
                   )
                 }''${GST_PLUGIN_SYSTEM_PATH_1_0:+:$GST_PLUGIN_SYSTEM_PATH_1_0}"
               ''
-              # gpui_apple compiles its shaders with `xcrun -sdk macosx metal` at build
-              # time. The Nix Apple SDK has no Metal toolchain, so hand xcrun back to the
+              # gpui_platform_apple compiles its shaders with `xcrun -sdk macosx metal` at
+              # build time. The Nix Apple SDK has no Metal toolchain, so hand xcrun back to the
               # installed Xcode. Clang follows DEVELOPER_DIR too and then reads Xcode's C
               # headers beside the Nix libc++, which breaks any C++ a build script compiles,
               # so C++ compiles are pinned to the Nix SDK through CXXFLAGS. Only compiles: the
-              # link still has to see Xcode's SDK, which is where libsqlite3 comes from.
+              # link still goes through Xcode's SDK.
               + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
                 # xcode-select echoes DEVELOPER_DIR back when it is set, so ask with it unset.
                 if xcode="$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p 2>/dev/null)"; then
@@ -438,10 +473,25 @@
       };
 
       homeManagerModules = {
-        default = import ./nix/modules/hm-module.nix self;
-        sonora = import ./nix/modules/hm-module.nix self;
+        default =
+          { pkgs, lib, ... }:
+          {
+            imports = [ ./packaging/nix/home-manager.nix ];
+            programs.sonora.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          };
+        sonora = self.homeManagerModules.default;
       };
 
       homeModules = self.homeManagerModules;
+
+      nixosModules = {
+        default =
+          { pkgs, lib, ... }:
+          {
+            imports = [ ./packaging/nix/nixos.nix ];
+            programs.sonora.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          };
+        sonora = self.nixosModules.default;
+      };
     };
 }

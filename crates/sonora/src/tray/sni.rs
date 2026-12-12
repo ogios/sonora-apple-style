@@ -1,3 +1,6 @@
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+
 use anyhow::{Context as _, Result};
 use ksni::blocking::{Handle, TrayMethods as _};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
@@ -8,10 +11,13 @@ use super::{Art, Event, Shown};
 
 const ID: &str = "sonora";
 const ICON_NAME: &str = "sonora";
-const PNG: &[u8] = include_bytes!("../../../../assets/tray/sonora.png");
 /// Flatpak writes this file into every sandbox it starts.
 const FLATPAK_INFO: &str = "/.flatpak-info";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+
+/// Whether a tray is hosted, being asked on a thread of its own from the moment the icon is made,
+/// so the bus handshake runs while the rest of the tray is set up rather than after it.
+static HOSTED: Mutex<Option<JoinHandle<bool>>> = Mutex::new(None);
 
 pub struct Icon {
     /// What a fresh service is spawned from when the icon goes into the tray. It only follows
@@ -22,43 +28,27 @@ pub struct Icon {
 
 impl Icon {
     pub fn new(sender: UnboundedSender<Event>) -> Option<Self> {
-        let pixmap = match image::load_from_memory(PNG) {
-            Ok(image) => {
-                let image = image.into_rgba8();
-                let (width, height) = image.dimensions();
-                let mut data = image.into_raw();
-                for pixel in data.as_chunks_mut::<4>().0 {
-                    pixel.rotate_right(1);
-                }
-                vec![ksni::Icon {
-                    width: width as i32,
-                    height: height as i32,
-                    data,
-                }]
-            }
-            Err(error) => {
-                log::warn!("tray: cannot decode the tray icon: {error:#}");
-                Vec::new()
-            }
-        };
+        let asking = std::thread::Builder::new()
+            .name("tray-host".to_owned())
+            .spawn(ask_hosted)
+            .ok();
+        *HOSTED.lock().unwrap_or_else(PoisonError::into_inner) = asking;
         let item = Item {
             sender,
-            pixmap,
+            pixmap: Arc::default(),
             icon_name: icon_name(sandboxed()),
             shown: None,
         };
         Some(Self { item, handle: None })
     }
 
-    /// Whether a status notifier watcher is on the session bus, so there is a tray to bring Sonora
-    /// back from. It asks the bus, not the watcher, so it works while the icon is out.
+    /// Checks the session bus for a tray watcher even when the icon is hidden.
+    /// The first call joins the check started by `new`.
     pub fn hosted() -> bool {
-        match watched() {
-            Ok(hosted) => hosted,
-            Err(error) => {
-                log::warn!("tray: cannot ask the session bus for a tray: {error:#}");
-                false
-            }
+        let asking = HOSTED.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match asking.map(JoinHandle::join) {
+            Some(Ok(hosted)) => hosted,
+            _ => ask_hosted(),
         }
     }
 
@@ -97,7 +87,9 @@ fn spawn(item: Item) -> Result<Handle<Item>> {
 #[derive(Clone)]
 struct Item {
     sender: UnboundedSender<Event>,
-    pixmap: Vec<ksni::Icon>,
+    /// The icon in every size a host may draw, decoded on the tray's own thread the first time a
+    /// host asks for it, so an icon that stays out of the tray decodes nothing.
+    pixmap: Arc<OnceLock<Vec<ksni::Icon>>>,
     icon_name: String,
     shown: Option<Shown>,
 }
@@ -145,7 +137,7 @@ impl ksni::Tray for Item {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.pixmap.clone()
+        self.pixmap.get_or_init(pixmap).clone()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -161,7 +153,7 @@ impl ksni::Tray for Item {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Event::Show);
+        self.send(Event::Window);
     }
 
     fn secondary_activate(&mut self, _x: i32, _y: i32) {
@@ -195,6 +187,44 @@ impl ksni::Tray for Item {
     }
 }
 
+/// Asks the session bus whether a tray is hosted, counting a bus that cannot be asked as none.
+fn ask_hosted() -> bool {
+    match watched() {
+        Ok(hosted) => hosted,
+        Err(error) => {
+            log::warn!("tray: cannot ask the session bus for a tray: {error:#}");
+            false
+        }
+    }
+}
+
+/// The app icon in the sizes a tray draws, as the ARGB pixmaps a status notifier host takes.
+fn pixmap() -> Vec<ksni::Icon> {
+    crate::assets::LINUX_ICONS
+        .iter()
+        .filter(|(size, _)| *size <= 64)
+        .filter_map(|(_, png)| match image::load_from_memory(png) {
+            Ok(image) => {
+                let image = image.into_rgba8();
+                let (width, height) = image.dimensions();
+                let mut data = image.into_raw();
+                for pixel in data.as_chunks_mut::<4>().0 {
+                    pixel.rotate_right(1);
+                }
+                Some(ksni::Icon {
+                    width: width as i32,
+                    height: height as i32,
+                    data,
+                })
+            }
+            Err(error) => {
+                log::warn!("tray: cannot decode the tray icon: {error:#}");
+                None
+            }
+        })
+        .collect()
+}
+
 fn watched() -> Result<bool> {
     let bus = zbus::blocking::Connection::session().context("cannot reach the session bus")?;
     let name = zbus::names::BusName::try_from(WATCHER).context("cannot name the watcher")?;
@@ -209,10 +239,11 @@ fn sandboxed() -> bool {
 }
 
 /// The themed icon to ask the host for, or none when the host's theme cannot be counted on to
-/// have it. A Flatpak or AppImage install puts no `sonora` icon where the host looks, and hosts
+/// have it. A Flatpak, AppImage or Snap install puts no `sonora` icon where the host looks, and hosts
 /// such as Quickshell draw a placeholder for a name they cannot find rather than the pixmap.
 fn icon_name(sandboxed: bool) -> String {
-    let packaged = sandboxed || std::env::var_os("APPIMAGE").is_some();
+    let packaged =
+        sandboxed || std::env::var_os("APPIMAGE").is_some() || std::env::var_os("SNAP").is_some();
     match packaged {
         true => String::new(),
         false => ICON_NAME.to_owned(),

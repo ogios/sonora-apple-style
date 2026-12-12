@@ -1,21 +1,34 @@
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, CursorStyle, Element, ElementInputHandler, Entity, GlobalElementId,
-    InspectorElementId, LayoutId, MouseButton, PaintQuad, Pixels, Point, ShapedLine, Style,
-    TextRun, UnderlineStyle, Window, div, fill, point, px, relative, size, svg,
+    App, Bounds, BoxShadow, ContentMask, Context, CursorStyle, DispatchPhase, Element,
+    ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId, MouseButton,
+    MouseMoveEvent, PaintQuad, Pixels, Point, ShapedLine, Style, TextRun, UnderlineStyle, Window,
+    div, fill, point, px, relative, size, svg,
 };
 
 use i18n::t;
 
 use crate::button::Button;
-use crate::glass::{blurring, glass, liquid, liquid_radius};
+use crate::glass::{Glass as _, blurring};
 use crate::input::{
     CARET, CARET_LINES, Copy, Cut, INPUT_CONTEXT, Input, Paste, SelectAll, clamp_offset,
-    clamp_range, masked_text, primary_paste,
+    clamp_range, masked_text, primary_paste, span,
 };
 use crate::menu::{Menu, MenuItem};
+use crate::motion::mix;
 use crate::popup::Popup;
 use crate::theme::ActiveTheme as _;
+
+/// How much of the foreground a field takes as its fill. At rest it is edged in the theme's
+/// border, as every other control is, so the adaptive theme tints it with them. Focused, its
+/// edge takes this much of the accent and its ring this much, and a turned down field's ring
+/// this much of the danger colour.
+const FILL: f32 = 0.045;
+const FOCUS_EDGE: f32 = 0.6;
+const FOCUS_RING: f32 = 0.25;
+const RING: f32 = 0.4;
+/// How far that ring reaches past the field.
+const RING_WIDTH: Pixels = px(2.);
 
 struct Text {
     input: Entity<Input>,
@@ -27,14 +40,6 @@ struct Painted {
     origin: Point<Pixels>,
     caret: Option<PaintQuad>,
     selection: Option<PaintQuad>,
-}
-
-impl IntoElement for Text {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Text {
@@ -155,10 +160,31 @@ impl Element for Text {
         let line = window
             .text_system()
             .shape_line(text, font_size, &runs, None);
-        let left = match input.end {
-            true => bounds.left() + (bounds.size.width - line.width - CARET).max(Pixels::ZERO),
-            false => bounds.left(),
+        // Text wider than the field scrolls under it, by just enough to keep the caret in sight,
+        // so what is cut off is on the side the caret is not. Deleting never leaves a blank tail
+        // while there is text to fill it.
+        let room = (bounds.size.width - CARET).max(Pixels::ZERO);
+        let overflow = (line.width - room).max(Pixels::ZERO);
+        let caret_x = line.x_for_index(cursor);
+        let mut scroll = input.scroll.min(overflow);
+        if caret_x - scroll > room {
+            scroll = caret_x - room;
+        }
+        if caret_x < scroll {
+            scroll = caret_x;
+        }
+        let left = match (overflow > Pixels::ZERO, input.end) {
+            (true, _) => bounds.left() - scroll,
+            (false, true) => {
+                bounds.left() + (bounds.size.width - line.width - CARET).max(Pixels::ZERO)
+            }
+            (false, false) => bounds.left(),
         };
+        let scroll = match overflow > Pixels::ZERO {
+            true => scroll,
+            false => Pixels::ZERO,
+        };
+        self.input.update(cx, |input, _| input.scroll = scroll);
 
         let (selection, caret) = match selected.is_empty() {
             true => (
@@ -176,10 +202,7 @@ impl Element for Text {
             ),
             false => (
                 Some(fill(
-                    Bounds::from_corners(
-                        point(left + line.x_for_index(selected.start), bounds.top()),
-                        point(left + line.x_for_index(selected.end), bounds.bottom()),
-                    ),
+                    span(&line, selected, left, bounds),
                     theme.selection.opacity(0.4),
                 )),
                 None,
@@ -212,27 +235,39 @@ impl Element for Text {
         );
 
         let focused = focus.is_focused(window);
-        if focused && let Some(selection) = painted.selection.take() {
-            window.paint_quad(selection);
-        }
-
         let Some(line) = painted.line.take() else {
             return;
         };
         let origin = painted.origin;
-        line.paint(
-            origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .ok();
+        // text scrolled under the field stays inside the text's own box, clear of the icon and
+        // the buttons beside it
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if focused && let Some(selection) = painted.selection.take() {
+                window.paint_quad(selection);
+            }
+            line.paint(
+                origin,
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
+            if focused && let Some(caret) = painted.caret.take() {
+                window.paint_quad(caret);
+            }
+        });
 
-        if focused && let Some(caret) = painted.caret.take() {
-            window.paint_quad(caret);
-        }
+        // A drag that began in the field follows the pointer anywhere in the window until the
+        // button comes up, as native text fields do, so overflowing text can be selected past
+        // the field's edges.
+        let input = self.input.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && event.dragging() {
+                input.update(cx, |input, cx| input.drag_to(event.position, cx));
+            }
+        });
 
         self.input.update(cx, |input, _| {
             input.last_layout = (!input.content.is_empty()).then_some(line);
@@ -244,19 +279,49 @@ impl Element for Text {
 impl Render for Input {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        let height = match self.compact {
-            true => theme.metrics.control_small,
-            false => theme.metrics.field,
+        let height = match (self.bare, self.compact) {
+            (true, _) => theme.metrics.list_row,
+            (false, true) => theme.metrics.control_small,
+            (false, false) => theme.metrics.field,
         };
-        // Inset fields follow the menu's panel radius so their corners stay concentric.
-        let radius = match (self.tucked, liquid(cx)) {
-            (true, true) => {
-                crate::tucked(liquid_radius(cx), window).max(crate::tucked(theme.radius, window))
-            }
-            (true, false) => crate::tucked(theme.radius, window),
-            (false, _) => theme.radius,
+        let radius = match self.tucked {
+            true => crate::tucked(theme.radius, window),
+            false => theme.radius,
         };
 
+        let focused = self.focus_handle.is_focused(window);
+        // a bordered field wears a soft ring outside its edge while it has the focus, and a
+        // danger tinted one while it holds something turned down
+        // The focus ring grows out of the edge as the field takes the focus and sinks back into
+        // it as the field lets go, drawn frame by frame here rather than through an animation
+        // wrapper, which would hide the field's role from screen readers. A turned down field
+        // keeps its danger ring still.
+        let turned = self.ring.turning(focused);
+        let shown = match (self.invalid, self.ring.progress().filter(|_| turned)) {
+            (true, _) => 1.,
+            (false, Some(t)) => {
+                window.request_animation_frame();
+                match focused {
+                    true => t,
+                    false => 1. - t,
+                }
+            }
+            (false, None) => f32::from(u8::from(focused)),
+        };
+        let edge = match self.invalid {
+            true => theme.danger,
+            false => mix(theme.border, theme.primary.opacity(FOCUS_EDGE), shown),
+        };
+        let ring = (shown > 0.).then(|| BoxShadow {
+            color: match self.invalid {
+                true => theme.danger.opacity(RING),
+                false => theme.primary.opacity(FOCUS_RING * shown),
+            },
+            offset: point(Pixels::ZERO, Pixels::ZERO),
+            blur_radius: Pixels::ZERO,
+            spread_radius: RING_WIDTH * shown,
+            inset: false,
+        });
         let empty = self.selected_range.is_empty();
         let context_menu = self.context_menu.map(|position| {
             let paste = cx
@@ -267,7 +332,7 @@ impl Render for Input {
                 position,
                 Menu::new("input-context-menu")
                     .item(
-                        MenuItem::new("cut", t!("menu-cut"))
+                        MenuItem::new("cut", t!("common-cut"))
                             .icon("icons/scissors.svg")
                             .when(empty, MenuItem::disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -277,7 +342,7 @@ impl Render for Input {
                             })),
                     )
                     .item(
-                        MenuItem::new("copy", t!("menu-copy"))
+                        MenuItem::new("copy", t!("common-copy"))
                             .icon("icons/copy.svg")
                             .when(empty, MenuItem::disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -287,7 +352,7 @@ impl Render for Input {
                             })),
                     )
                     .item(
-                        MenuItem::new("paste", t!("menu-paste"))
+                        MenuItem::new("paste", t!("common-paste"))
                             .icon("icons/clipboard-paste.svg")
                             .when(!paste, MenuItem::disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -306,13 +371,31 @@ impl Render for Input {
                             })),
                     ),
             )
-            .on_close(cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }))
+            .on_close(cx.listener(|this, _, window, cx| this.context_menu_closed(window, cx)))
         });
 
         div()
+            // The focus handle doubles as the element id, since every field
+            // owns one and it stays stable for the life of the field.
+            .id(&self.focus_handle)
+            .role(match self.masked {
+                true => gpui::accesskit::Role::PasswordInput,
+                false => gpui::accesskit::Role::TextInput,
+            })
+            .map(|this| match self.name.as_ref() {
+                Some(key) => this
+                    .aria_label(i18n::lookup(key, None))
+                    .when(!self.hint.is_empty(), |this| {
+                        this.aria_placeholder(self.placeholder())
+                    }),
+                None => this.when(!self.hint.is_empty(), |this| {
+                    this.aria_label(self.placeholder())
+                }),
+            })
+            .when_some(
+                (!self.masked && !self.content.is_empty()).then(|| self.content.clone()),
+                |this, value| this.aria_value(value),
+            )
             .flex()
             .flex_1()
             .items_center()
@@ -323,16 +406,23 @@ impl Render for Input {
             .rounded(radius)
             // a field tucked into a frosted menu takes the menu's own translucent row fill, since
             // a flat one would sit on the frost as a solid slab
-            .map(|this| match (self.blurred, self.tucked, blurring(cx)) {
-                (true, _, true) => glass(this, cx),
-                (false, true, true) => this.bg(theme.secondary_hover),
-                _ => this.bg(theme.secondary),
-            })
+            .map(
+                |this| match (self.bare, self.blurred, self.tucked, blurring(cx)) {
+                    (true, ..) => this,
+                    (false, true, _, true) => this.glass(cx),
+                    (false, false, true, true) => this.bg(theme.secondary_hover),
+                    _ => this.bg(theme.foreground.opacity(FILL)),
+                },
+            )
             .when(self.blurred, |this| this.shadow_sm())
             .when_else(
-                self.tucked,
+                self.tucked || self.bare,
                 |this| this.w_full(),
-                |this| this.border_1().border_color(theme.border),
+                |this| {
+                    this.border_1()
+                        .border_color(edge)
+                        .when_some(ring, |this, ring| this.shadow(vec![ring]))
+                },
             )
             .overflow_hidden()
             .key_context(INPUT_CONTEXT)
@@ -367,21 +457,22 @@ impl Render for Input {
             .when(primary_paste(), |this| {
                 this.on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             })
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .when_some(self.icon.clone(), |this, path| {
                 this.child(
                     svg()
                         .path(icons::path(path))
-                        .size_4()
+                        .map(|icon| match self.bare {
+                            true => icon.size_5(),
+                            false => icon.size_4(),
+                        })
                         .flex_none()
                         .text_color(theme.muted_foreground),
                 )
             })
-            .child(Text {
-                input: cx.entity().clone(),
-            })
+            .child(Text { input: cx.entity() })
             .when_some(self.suffix.clone(), |this, key| {
                 this.child(
                     div()
@@ -389,6 +480,16 @@ impl Render for Input {
                         .text_size(theme.text(crate::Text::Label))
                         .text_color(theme.muted_foreground)
                         .child(i18n::lookup(&key, None)),
+                )
+            })
+            .when_some(self.trailing.clone(), |this, text| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_size(theme.text(crate::Text::Label))
+                        .text_color(theme.muted_foreground)
+                        .font_features(crate::tabular())
+                        .child(text),
                 )
             })
             .when(self.clearable && !self.content.is_empty(), |this| {

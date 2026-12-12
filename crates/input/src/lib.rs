@@ -1,11 +1,22 @@
-use gpui::{KeyBinding, actions};
+use std::collections::BTreeMap;
+
+use gpui::{App, KeyBinding, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
     DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    Paste, Remove, Right, SelectAll, SelectEnd, SelectHome, SelectLeft, SelectNext, SelectPrevious,
-    SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette, Space, Submit,
-    TABLE_CONTEXT, WordLeft, WordRight,
+    MoveRowDown, MoveRowUp, NextField, PageDown, PageUp, Paste, PreviousField, Remove, Right,
+    SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
+    SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
+    Space, Submit, TABLE_CONTEXT, WordLeft, WordRight,
 };
+
+mod shortcuts;
+mod throttle;
+
+pub use shortcuts::{
+    Section, Shortcut, assign, clear, keystroke_of, reset, shortcut, shortcuts, shown,
+};
+pub use throttle::Throttle;
 
 actions!(
     sonora,
@@ -16,16 +27,34 @@ actions!(
         TogglePlayback,
         SongPrevious,
         SongNext,
+        VolumeUp,
+        VolumeDown,
+        SeekBack,
+        SeekForward,
         ToggleShuffle,
         ToggleRepeat,
+        CycleRepeat,
         NavigateBack,
         NavigateForward,
         OpenFilter,
         OpenSearch,
         OpenSettings,
+        OpenHome,
+        OpenHistory,
+        OpenSongs,
+        OpenAlbums,
+        OpenArtists,
+        OpenPlaylists,
+        OpenRadio,
         ToggleFullscreen,
         ToggleQueue,
         ToggleLyrics,
+        TogglePowerbar,
+        PowerbarDetails,
+        PowerbarQueue,
+        SearchQueue,
+        ShowMembers,
+        ToggleComments,
         CloseWindow,
         MinimizeWindow,
         ZoomWindow,
@@ -37,24 +66,52 @@ actions!(
         DecreaseFontSize,
         ResetFontSize,
         Undo,
-        Redo
+        Redo,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
+/// The context of the cover viewer, open above an album, playlist or artist page.
+pub const COVER_VIEWER_CONTEXT: &str = "CoverViewer";
 pub const SEARCH_CONTEXT: &str = "Search";
+pub const POWERBAR_CONTEXT: &str = "Powerbar";
+/// The context of an open list of checkboxes, where Space ticks the row under the cursor and
+/// Enter keeps what is ticked.
+pub const CHECKLIST_CONTEXT: &str = "Checklist";
+/// The context of the open page filter, the field `/` drops into. The keys a single-line field
+/// has no use for walk the list the page shows, so what the query narrowed can be picked and
+/// played without the query being left behind.
+pub const FILTER_CONTEXT: &str = "Filter";
 
 /// Every key binding, in precedence order: GPUI prefers the deepest matching context and,
 /// within one, the binding registered last, so the macOS set at the end overrides the shared one.
-pub fn bindings() -> Vec<KeyBinding> {
-    let mut bindings = shared();
+/// The shortcuts come before the shared set so that a key the page takes for a list, such as
+/// Up and Down, keeps the list's binding when both match. Once the list lets the key go, GPUI
+/// tries the next binding, which is how the arrow keys reach the volume and seek shortcuts.
+/// `overrides` holds the keys the user chose for shortcuts under Settings, Keybinds, by
+/// shortcut id. A shortcut missing from it keeps its defaults, and an empty list unbinds it.
+pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
+    let mut bindings = shortcuts::bindings(overrides, cx);
+    bindings.extend(shared());
     if cfg!(target_os = "macos") {
         bindings.extend(macos());
     }
     bindings
 }
 
-/// The bindings every platform gets; both `cmd-` and `ctrl-` are registered for each shortcut.
+/// Where the keys walk the list a page shows: on the page itself, away from any text field,
+/// menu, form, table or search of its own, each of which answers them first.
+fn browsing() -> String {
+    format!(
+        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT}"
+    )
+}
+
+/// The fixed bindings every platform gets: quitting, equalizer undo, lists, menus, search, forms
+/// and text editing. Both `cmd-` and `ctrl-` are registered for each shortcut.
 fn shared() -> Vec<KeyBinding> {
     let editing = Some(INPUT_CONTEXT);
     let away_from_text = format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}");
@@ -62,62 +119,79 @@ fn shared() -> Vec<KeyBinding> {
     let form = Some(FORM_CONTEXT);
     let menu = Some(MENU_CONTEXT);
     let search = Some(SEARCH_CONTEXT);
-    let browsing = format!(
-        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT}"
-    );
+    let filter = Some(FILTER_CONTEXT);
+    let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
+    let typing = format!("{SEARCH_CONTEXT} > {INPUT_CONTEXT}");
 
     vec![
         KeyBinding::new("down", SelectNext, table),
         KeyBinding::new("up", SelectPrevious, table),
         KeyBinding::new("shift-down", SelectNext, table),
         KeyBinding::new("shift-up", SelectPrevious, table),
+        KeyBinding::new("pagedown", PageDown, table),
+        KeyBinding::new("pageup", PageUp, table),
+        KeyBinding::new("shift-pagedown", PageDown, table),
+        KeyBinding::new("shift-pageup", PageUp, table),
+        KeyBinding::new("home", SelectFirst, table),
+        KeyBinding::new("end", SelectLast, table),
+        KeyBinding::new("shift-home", SelectFirst, table),
+        KeyBinding::new("shift-end", SelectLast, table),
+        KeyBinding::new("cmd-a", SelectAllRows, table),
+        KeyBinding::new("ctrl-a", SelectAllRows, table),
         KeyBinding::new("enter", Activate, table),
         KeyBinding::new("delete", Remove, table),
         KeyBinding::new("escape", Deselect, table),
+        KeyBinding::new("alt-up", MoveRowUp, table),
+        KeyBinding::new("alt-down", MoveRowDown, table),
         KeyBinding::new("down", SelectNext, Some(&browsing)),
         KeyBinding::new("up", SelectPrevious, Some(&browsing)),
         KeyBinding::new("shift-down", SelectNext, Some(&browsing)),
         KeyBinding::new("shift-up", SelectPrevious, Some(&browsing)),
+        KeyBinding::new("pagedown", PageDown, Some(&browsing)),
+        KeyBinding::new("pageup", PageUp, Some(&browsing)),
+        KeyBinding::new("shift-pagedown", PageDown, Some(&browsing)),
+        KeyBinding::new("shift-pageup", PageUp, Some(&browsing)),
+        KeyBinding::new("home", SelectFirst, Some(&browsing)),
+        KeyBinding::new("end", SelectLast, Some(&browsing)),
+        KeyBinding::new("shift-home", SelectFirst, Some(&browsing)),
+        KeyBinding::new("shift-end", SelectLast, Some(&browsing)),
+        KeyBinding::new("cmd-a", SelectAllRows, Some(&browsing)),
+        KeyBinding::new("ctrl-a", SelectAllRows, Some(&browsing)),
         KeyBinding::new("enter", Activate, Some(&browsing)),
         KeyBinding::new("delete", Remove, Some(&browsing)),
         KeyBinding::new("escape", Deselect, Some(&browsing)),
+        KeyBinding::new("down", SelectNext, filter),
+        KeyBinding::new("up", SelectPrevious, filter),
+        KeyBinding::new("shift-down", SelectNext, filter),
+        KeyBinding::new("shift-up", SelectPrevious, filter),
+        KeyBinding::new("pagedown", PageDown, filter),
+        KeyBinding::new("pageup", PageUp, filter),
+        KeyBinding::new("shift-pagedown", PageDown, filter),
+        KeyBinding::new("shift-pageup", PageUp, filter),
+        KeyBinding::new("enter", Activate, filter),
         KeyBinding::new("down", SelectNext, search),
         KeyBinding::new("up", SelectPrevious, search),
         KeyBinding::new("left", SelectLeft, Some(&results)),
         KeyBinding::new("right", SelectRight, Some(&results)),
         KeyBinding::new("enter", Activate, Some(&results)),
+        KeyBinding::new("shift-enter", SearchQueue, Some(&results)),
         KeyBinding::new("escape", Deselect, Some(&results)),
+        KeyBinding::new("enter", Submit, Some(&typing)),
+        KeyBinding::new("shift-enter", SearchQueue, Some(&typing)),
         KeyBinding::new("down", SelectNext, menu),
         KeyBinding::new("up", SelectPrevious, menu),
         KeyBinding::new("tab", SelectNext, menu),
         KeyBinding::new("shift-tab", SelectPrevious, menu),
         KeyBinding::new("enter", Submit, menu),
-        KeyBinding::new("alt-left", NavigateBack, None),
-        KeyBinding::new("alt-right", NavigateForward, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("cmd-r", Refresh, None),
-        KeyBinding::new("ctrl-r", Refresh, None),
-        KeyBinding::new("cmd-f", OpenFilter, None),
-        KeyBinding::new("ctrl-f", OpenFilter, None),
-        KeyBinding::new("shift-cmd-f", OpenSearch, None),
-        KeyBinding::new("shift-ctrl-f", OpenSearch, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-=", IncreaseFontSize, None),
-        KeyBinding::new("ctrl-=", IncreaseFontSize, None),
-        KeyBinding::new("cmd-+", IncreaseFontSize, None),
-        KeyBinding::new("ctrl-+", IncreaseFontSize, None),
-        KeyBinding::new("cmd--", DecreaseFontSize, None),
-        KeyBinding::new("ctrl--", DecreaseFontSize, None),
-        KeyBinding::new("cmd-0", ResetFontSize, None),
-        KeyBinding::new("ctrl-0", ResetFontSize, None),
-        KeyBinding::new("space", TogglePlayback, Some(&away_from_text)),
-        KeyBinding::new("ctrl-left", SongPrevious, Some(&away_from_text)),
-        KeyBinding::new("ctrl-right", SongNext, Some(&away_from_text)),
-        KeyBinding::new("f", ToggleFullscreen, Some(&away_from_text)),
-        KeyBinding::new("f11", ToggleWindowFullscreen, None),
+        KeyBinding::new("down", SelectNext, Some(POWERBAR_CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(POWERBAR_CONTEXT)),
+        KeyBinding::new("enter", Submit, Some(POWERBAR_CONTEXT)),
+        KeyBinding::new("shift-enter", PowerbarQueue, Some(POWERBAR_CONTEXT)),
+        KeyBinding::new("ctrl-enter", PowerbarDetails, Some(POWERBAR_CONTEXT)),
+        KeyBinding::new("cmd-enter", PowerbarDetails, Some(POWERBAR_CONTEXT)),
         KeyBinding::new("cmd-z", Undo, Some(&away_from_text)),
         KeyBinding::new("ctrl-z", Undo, Some(&away_from_text)),
         KeyBinding::new("shift-cmd-z", Redo, Some(&away_from_text)),
@@ -157,23 +231,30 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Dismiss, editing),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
+        KeyBinding::new("tab", NextField, form),
+        KeyBinding::new("shift-tab", PreviousField, form),
+        KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
+        KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
+        KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
+        KeyBinding::new("=", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
+        KeyBinding::new("-", ZoomOut, Some(COVER_VIEWER_CONTEXT)),
+        KeyBinding::new("0", ZoomReset, Some(COVER_VIEWER_CONTEXT)),
     ]
 }
 
 /// What a Mac user expects on top of the shared set: the standard window and application
-/// shortcuts, `cmd-[`/`cmd-]` history, and the Cocoa text-field conventions, `alt` for words,
-/// `cmd` for the line and the Emacs control keys.
+/// shortcuts, and the Cocoa text-field conventions, `alt` for words, `cmd` for the line and the
+/// Emacs control keys.
 fn macos() -> Vec<KeyBinding> {
     let editing = Some(INPUT_CONTEXT);
+    let table = Some(TABLE_CONTEXT);
+    let browsing = browsing();
 
     vec![
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
-        KeyBinding::new("ctrl-cmd-f", ToggleWindowFullscreen, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-[", NavigateBack, None),
-        KeyBinding::new("cmd-]", NavigateForward, None),
         KeyBinding::new("alt-left", WordLeft, editing),
         KeyBinding::new("alt-right", WordRight, editing),
         KeyBinding::new("shift-alt-left", SelectWordLeft, editing),
@@ -186,6 +267,14 @@ fn macos() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-down", End, editing),
         KeyBinding::new("shift-cmd-up", SelectHome, editing),
         KeyBinding::new("shift-cmd-down", SelectEnd, editing),
+        KeyBinding::new("cmd-up", SelectFirst, table),
+        KeyBinding::new("cmd-down", SelectLast, table),
+        KeyBinding::new("shift-cmd-up", SelectFirst, table),
+        KeyBinding::new("shift-cmd-down", SelectLast, table),
+        KeyBinding::new("cmd-up", SelectFirst, Some(&browsing)),
+        KeyBinding::new("cmd-down", SelectLast, Some(&browsing)),
+        KeyBinding::new("shift-cmd-up", SelectFirst, Some(&browsing)),
+        KeyBinding::new("shift-cmd-down", SelectLast, Some(&browsing)),
         KeyBinding::new("ctrl-a", Home, editing),
         KeyBinding::new("ctrl-e", End, editing),
         KeyBinding::new("ctrl-b", Left, editing),

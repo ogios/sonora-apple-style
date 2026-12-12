@@ -1,5 +1,7 @@
+use std::rc::Rc;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClickEvent, Hsla, Pixels, SharedString, StyleRefinement, Window, px};
+use gpui::{AnyElement, App, Hsla, Pixels, SharedString, StyleRefinement, Window, px};
 
 use crate::button::Button;
 use crate::menu::{Menu, MenuItem, TRIGGER_GAP};
@@ -19,24 +21,31 @@ pub struct Picker {
     key: &'static str,
     group: Popovers,
     face: Face,
+    /// What a screen reader calls the trigger, read before the current choice.
+    name: Option<SharedString>,
     /// A small element drawn before the current choice on the trigger.
     leading: Option<AnyElement>,
     tooltip: Option<&'static str>,
     above: bool,
     tint: Option<Hsla>,
+    /// The colour of the status dot over the trigger's icon, `None` for no dot.
+    status: Option<Hsla>,
+    /// How far the trigger's icon is turned, in turns.
+    turn: f32,
     selected: bool,
     small: bool,
+    /// Draws a labelled trigger without its outline, like the icon buttons around it.
+    ghost: bool,
     width: Pixels,
     left: bool,
     sticky: bool,
     disabled: bool,
     items: Vec<MenuItem>,
     menu: Option<Menu>,
-    /// How tall the menu grows before it scrolls, unbounded when `None`.
+    hold_items: Vec<MenuItem>,
+    /// How tall the menu grows before it scrolls, as far as the window allows when `None`.
     scroll_after: Option<Pixels>,
     on_open: Option<Open>,
-    /// The side of a round glass trigger, for an icon picker standing among round buttons.
-    round: Option<Pixels>,
 }
 
 impl Picker {
@@ -50,21 +59,25 @@ impl Picker {
             key,
             group: group.clone(),
             face: Face::Label(current.into()),
+            name: None,
             leading: None,
             tooltip: None,
             above: false,
             tint: None,
+            status: None,
+            turn: 0.,
             selected: false,
             small: true,
+            ghost: false,
             width: Self::REGULAR,
             left: false,
             sticky: false,
             disabled: false,
             items: Vec::new(),
             menu: None,
+            hold_items: Vec::new(),
             scroll_after: None,
             on_open: None,
-            round: None,
         }
     }
 
@@ -82,6 +95,13 @@ impl Picker {
             face: Face::Plain(label.into()),
             ..Self::new(key, group, "")
         }
+    }
+
+    /// Names the trigger for screen readers after the setting it changes, so the current choice
+    /// is read as its description rather than as its name.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Draws `leading` before the current choice on the trigger, as the menu's items may draw
@@ -107,16 +127,27 @@ impl Picker {
         self
     }
 
+    /// Marks the trigger with a dot of `color` over its icon's top left corner.
+    pub fn status(mut self, color: Hsla) -> Self {
+        self.status = Some(color);
+        self
+    }
+
+    /// Rotates the trigger's icon by `turn` of a full turn, for an owner that animates it with
+    /// `Spin`.
+    pub fn turned(mut self, turn: f32) -> Self {
+        self.turn = turn;
+        self
+    }
+
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
     }
 
-    /// Draws an icon trigger as a round button `side` across in the filled style, which is a
-    /// slab of glass under Liquid Glass, for a picker among the round buttons of a hero.
-    pub fn round(mut self, side: Pixels) -> Self {
-        self.round = Some(side);
-        self.small = false;
+    /// Drops the outline of a labelled trigger, for one that sits among ghost buttons.
+    pub fn ghost(mut self) -> Self {
+        self.ghost = true;
         self
     }
 
@@ -156,12 +187,10 @@ impl Picker {
         self
     }
 
-    /// Runs `handler` when a click opens the menu, as for reading afresh what it lists.
-    pub fn on_open(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_open = Some(Box::new(handler));
+    /// Runs `handler` when a click or a long press opens the menu, as for reading afresh what it
+    /// lists.
+    pub fn on_open(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
+        self.on_open = Some(Rc::new(handler));
         self
     }
 
@@ -170,8 +199,14 @@ impl Picker {
         self
     }
 
-    /// Caps the menu at `height` and scrolls what does not fit. Ignored when a whole `menu` is
-    /// given, which brings its own.
+    /// Shows these choices instead of the menu while a long press holds it open.
+    pub fn hold_items(mut self, items: impl IntoIterator<Item = MenuItem>) -> Self {
+        self.hold_items.extend(items);
+        self
+    }
+
+    /// Caps the menu at `height` even where the window has room for more. The menu scrolls what
+    /// does not fit either way. Ignored when a whole `menu` is given, which brings its own.
     pub fn scroll_after(mut self, height: Pixels) -> Self {
         self.scroll_after = Some(height);
         self
@@ -191,21 +226,25 @@ impl RenderOnce for Picker {
             key,
             group,
             face,
+            name,
             leading,
             tooltip,
             above,
             tint,
+            status,
+            turn,
             selected,
             small,
+            ghost,
             width,
             left,
             sticky,
             disabled,
             items,
             menu,
+            hold_items,
             scroll_after,
             on_open,
-            round,
         } = self;
 
         let theme = *cx.theme();
@@ -228,42 +267,50 @@ impl RenderOnce for Picker {
         };
         let button = button
             .when(small, Button::small)
-            .when_some(round, |button, side| button.secondary().size(side).px_0())
+            .when(ghost, Button::ghost)
+            .when_some(name.clone(), Button::name)
             .when_some(leading, Button::leading)
             .when_some(tooltip, |button, key| match above {
                 true => button.tooltip_above(key),
                 false => button.tooltip(key),
             })
             .when_some(tint, Button::tint)
+            .when_some(status, Button::status)
+            .turned(turn)
             .disabled(disabled);
 
-        let menu = menu.unwrap_or_else(|| {
-            let menu = Menu::new(SharedString::from(format!("{key}-menu"))).w(width);
-            match scroll_after {
-                Some(height) => {
-                    let view = window.current_view();
-                    let scrollbar = window.use_keyed_state(
-                        SharedString::from(format!("{key}-menu-scroll")),
-                        cx,
-                        |_, _| Scrollbar::inset().watching(view),
-                    );
-                    menu.max_h(height).scrollbar(scrollbar)
-                }
-                None => menu,
-            }
+        // A long list stops at the window's edge rather than past it.
+        let view = window.current_view();
+        let scrolling_menu = |id: String, window: &mut Window, cx: &mut App| {
+            let scrollbar =
+                window.use_keyed_state(SharedString::from(format!("{id}-scroll")), cx, |_, _| {
+                    Scrollbar::inset().watching(view)
+                });
+            Menu::new(SharedString::from(id))
+                .w(width)
+                .scrollbar(scrollbar)
+                .when_some(scroll_after, |menu, height| menu.max_h(height))
+        };
+        let menu = menu.unwrap_or_else(|| scrolling_menu(format!("{key}-menu"), window, cx));
+        let place_menu = |menu: Menu| {
+            menu.top(drop)
+                .when_some(name.clone(), Menu::name)
+                .when_else(left, |menu| menu.left_0(), |menu| menu.right_0())
+        };
+        let hold_menu = (!hold_items.is_empty()).then(|| {
+            place_menu(scrolling_menu(format!("{key}-hold-menu"), window, cx).items(hold_items))
         });
-        let menu = menu.items(items).top(drop).when_else(
-            left,
-            |menu| menu.left_0(),
-            |menu| menu.right_0(),
-        );
 
         let mut popover = Popover::new(key, group)
             .button(button)
             .selected(selected)
-            .menu(menu)
+            .disabled(disabled)
+            .menu(place_menu(menu.items(items)))
+            .when_some(hold_menu, Popover::hold_menu)
             .when(!sticky, Popover::commands)
-            .when_some(on_open, |popover, on_open| popover.on_open(on_open));
+            .when_some(on_open, |popover, on_open| {
+                popover.on_open(move |_, window, cx| on_open(&(), window, cx))
+            });
         *popover.style() = style;
         popover
     }

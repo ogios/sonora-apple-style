@@ -1,51 +1,83 @@
+use std::time::Instant;
+
 use crate::shared::device_code::device_code;
-use crate::shared::popups::{AccountPicker, CookiePrompt};
+use crate::shared::marks::ProviderMark;
+use crate::shared::popups::{AccountPicker, CookiePrompt, Credentials, CredentialsPrompt};
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, Entity, FontWeight, IntoElement, Pixels, Render, SharedString, Window,
-    div, px, svg,
+    AnyElement, App, ClipboardItem, Context, Entity, Hsla, IntoElement, Pixels, Point, Render,
+    SharedString, Task, Window, div, hsla, img, point, px, relative, svg,
 };
 use i18n::t;
-use music::{AccountChoice, SignIn, SignInPrompt};
-use state::{Session, SessionState, Sonora, Usage};
+use music::{AccountChoices, SignIn, SignInPrompt};
+
+use crate::shared::row_button::RowButton as _;
+use crate::shared::sign_in::SignInChoice as _;
+use state::{ProviderInfo, Session, SessionState, Sonora, Usage};
 use ui::ActiveTheme as _;
-use ui::{Button, Checkbox, Input, Modal, TabBar, Text};
+use ui::Label;
+use ui::{
+    Button, Checkbox, Hint, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text,
+    mix,
+};
 
-const COLUMN: Pixels = px(280.);
-const LOGO: Pixels = px(48.);
-
-struct Column {
-    slug: &'static str,
-    name: &'static str,
-    options: Vec<SignIn>,
-    web_sign_in: bool,
-    disabled: bool,
-    cancel: bool,
-}
-
-enum LoginAction {
-    SignIn(SignIn),
-    Credentials,
-    Cookies(&'static str),
-}
-
-struct LoginOption {
-    id: SharedString,
-    label: SharedString,
-    action: LoginAction,
-    primary: bool,
-}
+/// How wide the sign-in card stands.
+const CARD: Pixels = px(400.);
+/// The app icon over the welcome.
+const ICON: Pixels = px(64.);
+/// The app icon as this platform shows it, registered by the binary's asset source.
+const APP_ICON: &str = "brand/sonora.svg";
+/// A provider's mark in its row.
+const MARK: Pixels = px(22.);
+/// The space between two provider rows.
+const ROW_GAP: Pixels = px(4.);
+/// How hard the frosted card blurs the lattice behind it.
+const FROST: Pixels = px(28.);
+/// How tall the bands are where the provider list fades out at its ends when the window is
+/// too short to show it whole.
+const FADE: Pixels = px(16.);
+/// How wide a sign-in choice or code dialog stands, as on the settings page.
+const DIALOG: Pixels = px(420.);
+/// How many buttons tall the sign-in choice stands, however few it lists.
+const CHOICES: f32 = 3.;
+/// How many 120 Hz ticks pass between frames while the pools only drift, which makes 30 Hz, and
+/// while a glow fades in or out, which makes 60 Hz.
+const DRIFT_TICKS: u32 = 4;
+const FADE_TICKS: u32 = 2;
+/// How far the glow's strength and colour move toward their targets each frame.
+const EASE: f32 = 0.3;
+/// How close the glow has to come to its target before it counts as settled.
+const SETTLED: f32 = 0.01;
+/// The pools that light the lattice: indigo, violet and a cool teal, so no provider's brand
+/// colour owns the backdrop. The glow behind a hovered provider takes that provider's brand.
+const POOLS: [(f32, f32, f32, f32); 3] = [
+    (0.66, 0.75, 0.62, 0.95),
+    (0.78, 0.70, 0.64, 0.85),
+    (0.50, 0.65, 0.52, 0.7),
+];
 
 pub struct LoginView {
     session: Entity<Session>,
     usage: Entity<Usage>,
     secret: Entity<Input>,
-    server: Entity<Input>,
-    username: Entity<Input>,
-    password: Entity<Input>,
+    credentials: Credentials,
     credentials_for: Option<&'static str>,
     manual_secret: Option<(&'static str, &'static str)>,
-    tab: usize,
+    /// The provider whose sign-in methods are up in a dialog, with its name.
+    choosing: Option<(&'static str, &'static str)>,
+    /// Whether a method picked in that dialog is running, so the dialog closes once it settles.
+    choice_running: bool,
+    /// The provider under the pointer, whose brand the glow behind it takes.
+    hovered: Option<&'static str>,
+    /// Where the glow sits: behind the middle of the card at the height the pointer entered
+    /// the hovered row. It stays put while the glow fades out.
+    glow_at: Option<Point<Pixels>>,
+    glow: f32,
+    lamp: Hsla,
+    started: Instant,
+    pacing: Option<Task<()>>,
+    scrollbar: Entity<Scrollbar>,
 }
 
 impl LoginView {
@@ -57,12 +89,18 @@ impl LoginView {
             session,
             usage,
             secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
-            server: cx.new(|cx| Input::new("login-server-hint", cx)),
-            username: cx.new(|cx| Input::new("login-username-hint", cx)),
-            password: cx.new(|cx| Input::new("login-password-hint", cx).masked()),
+            credentials: Credentials::new(cx),
             credentials_for: None,
             manual_secret: None,
-            tab: 0,
+            choosing: None,
+            choice_running: false,
+            hovered: None,
+            glow_at: None,
+            glow: 0.,
+            lamp: cx.theme().foreground,
+            started: Instant::now(),
+            pacing: None,
+            scrollbar: cx.new(|_| Scrollbar::inset()),
         }
     }
 
@@ -74,7 +112,7 @@ impl LoginView {
         let checked = self.usage.read(cx).consented();
         Checkbox::new("usage-consent", checked)
             .label(t!("login-usage-consent"))
-            .max_w(COLUMN)
+            .max_w(CARD)
             .text_color(cx.theme().muted_foreground)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.usage
@@ -98,9 +136,7 @@ impl LoginView {
 
     fn clear_credentials(&mut self, cx: &mut Context<Self>) {
         self.credentials_for = None;
-        self.server.update(cx, |input, cx| input.set_text("", cx));
-        self.username.update(cx, |input, cx| input.set_text("", cx));
-        self.password.update(cx, |input, cx| input.set_text("", cx));
+        self.credentials.clear(cx);
     }
 
     fn clear_secret(&mut self, cx: &mut Context<Self>) {
@@ -118,12 +154,9 @@ impl LoginView {
         let Some(slug) = self.credentials_for else {
             return;
         };
-        let server = self.server.read(cx).text().to_string();
-        let username = self.username.read(cx).text().to_string();
-        let password = self.password.read(cx).text().to_string();
-        if server.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
+        let Some((server, username, password)) = self.credentials.filled(slug, cx) else {
             return;
-        }
+        };
         self.clear_credentials(cx);
         self.start(
             slug,
@@ -163,179 +196,227 @@ impl LoginView {
             .update(cx, |session, cx| session.submit_input(text, cx));
     }
 
-    fn option_buttons(
-        &self,
-        slug: &'static str,
-        provider: &'static str,
-        method: &SignIn,
-        web_sign_in: bool,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Vec<Button> {
-        let options = match method {
-            SignIn::Secret => {
-                let mut options = Vec::new();
-                if web_sign_in {
-                    options.push(LoginOption {
-                        id: format!("sign-in-{slug}-cookies").into(),
-                        label: t!("login-sign-in", provider = provider),
-                        action: LoginAction::SignIn(SignIn::Secret),
-                        primary: true,
-                    });
-                }
-                options.push(LoginOption {
-                    id: format!("sign-in-{slug}-cookies-manual").into(),
-                    label: t!("login-connect-cookies"),
-                    action: LoginAction::Cookies(provider),
-                    primary: false,
-                });
-                options
-            }
-            SignIn::Default | SignIn::Anonymous | SignIn::Path(_) | SignIn::Credentials { .. } => {
-                let (suffix, label, action, primary) = match method {
-                    SignIn::Default => (
-                        "",
-                        t!("login-sign-in", provider = provider),
-                        LoginAction::SignIn(method.clone()),
-                        true,
-                    ),
-                    SignIn::Anonymous => (
-                        "-guest",
-                        t!("login-use", provider = provider),
-                        LoginAction::SignIn(method.clone()),
-                        true,
-                    ),
-                    SignIn::Path(_) => (
-                        "-path",
-                        t!("login-sign-in", provider = provider),
-                        LoginAction::SignIn(method.clone()),
-                        false,
-                    ),
-                    SignIn::Credentials { .. } => (
-                        "-server",
-                        t!("login-sign-in", provider = provider),
-                        LoginAction::Credentials,
-                        true,
-                    ),
-                    SignIn::Secret => unreachable!(),
-                };
-                vec![LoginOption {
-                    id: format!("sign-in-{slug}{suffix}").into(),
-                    label,
-                    action,
-                    primary,
-                }]
-            }
+    /// Starts a sign-in the way the provider asks for it, as the settings page does. One method
+    /// goes straight through, a server asks for its address and credentials, and anything with
+    /// a choice to make puts the choice up in a dialog.
+    fn pick(&mut self, slug: &'static str, cx: &mut Context<Self>) {
+        let Some(info) = self
+            .session
+            .read(cx)
+            .providers()
+            .find(|info| info.slug == slug)
+        else {
+            return;
         };
-
-        options
-            .into_iter()
-            .map(|option| self.login_button(slug, option, disabled, cx))
-            .collect()
-    }
-
-    fn login_button(
-        &self,
-        slug: &'static str,
-        option: LoginOption,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let button = Button::new(option.id)
-            .label(option.label)
-            .w_full()
-            .disabled(disabled)
-            .on_click(cx.listener(move |this, _, _, cx| match &option.action {
-                LoginAction::SignIn(method) => this.start(slug, method.clone(), cx),
-                LoginAction::Credentials => this.open_credentials(slug, cx),
-                LoginAction::Cookies(provider) => this.start_manual(slug, provider, cx),
-            }));
-        match option.primary {
-            true => button.primary(),
-            false => button.outline(),
+        let methods = SignIn::offered(&info.options, false);
+        let buttons: usize = methods
+            .iter()
+            .map(|method| method.buttons(info.web_sign_in))
+            .sum();
+        match methods.as_slice() {
+            [SignIn::Credentials { .. }] => self.open_credentials(slug, cx),
+            [SignIn::Secret] if buttons == 1 => self.start_manual(slug, info.name, cx),
+            [method] if buttons == 1 => self.start(slug, method.clone(), cx),
+            [] => {}
+            _ => {
+                self.acted(cx);
+                self.choosing = Some((slug, info.name));
+                cx.notify();
+            }
         }
     }
 
-    fn column(&self, column: Column, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.theme();
-        let Column {
-            slug,
-            name,
-            options,
-            web_sign_in,
-            disabled,
-            cancel,
-        } = column;
-        let options: Vec<&SignIn> = options
-            .iter()
-            .filter(|option| !matches!(option, SignIn::Anonymous))
-            .collect();
-
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_3()
-            .w(COLUMN)
-            .child(
-                svg()
-                    .path(icons::path(crate::shared::provider_logo(slug)))
-                    .size(LOGO)
-                    .flex_none()
-                    .text_color(theme.foreground),
-            )
-            .child(
-                div()
-                    .text_size(theme.text(Text::Large))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(name.to_string())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .w_full()
-                    .children(options.into_iter().flat_map(|method| {
-                        self.option_buttons(slug, name, method, web_sign_in, disabled, cx)
-                    }))
-                    .when(cancel, |this| {
-                        this.child(
-                            Button::new("cancel-sign-in")
-                                .label(t!("common-cancel"))
-                                .outline()
-                                .w_full()
-                                .on_click(cx.listener(|this, _, _, cx| this.abandon(cx))),
-                        )
-                    }),
-            )
+    fn close_choice(&mut self, cx: &mut Context<Self>) {
+        self.choosing = None;
+        self.choice_running = false;
+        cx.notify();
     }
 
-    fn guest_mode(&self, slug: &'static str, pending: bool, cx: &mut Context<Self>) -> Button {
-        Button::new("guest-mode")
-            .label(t!("login-guest-title"))
-            .outline()
-            .w_full()
-            .disabled(pending)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.start(slug, SignIn::Anonymous, cx);
-            }))
+    /// Lights the glow behind the card at the height the pointer came into the row, in the
+    /// provider's brand, and lets it fade once the pointer leaves.
+    fn hover(&mut self, slug: &'static str, inside: bool, window: &Window, cx: &mut Context<Self>) {
+        match inside {
+            true => {
+                let entered = window.mouse_position();
+                self.hovered = Some(slug);
+                self.glow_at = Some(point(window.viewport_size().width / 2., entered.y));
+            }
+            false if self.hovered == Some(slug) => self.hovered = None,
+            false => {}
+        }
+        cx.notify();
     }
 
-    fn code_prompt(&self, code: String, url: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.theme();
+    /// Eases the glow one step toward its targets and asks for the lattice's next frame on the
+    /// shared tick, faster while the glow is still moving.
+    fn pace(&mut self, lamp: Hsla, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.hovered {
+            Some(_) => 1.,
+            None => 0.,
+        };
+        self.glow += (target - self.glow) * EASE;
+        if self.hovered.is_some() {
+            self.lamp = mix(self.lamp, lamp, EASE);
+        }
+        let fading = (target - self.glow).abs() > SETTLED;
+        if self.pacing.is_some() {
+            return;
+        }
+        let ticks = match fading {
+            true => FADE_TICKS,
+            false => DRIFT_TICKS,
+        };
+        let timer = crate::shared::animation::next(ticks, cx);
+        let handle = window.window_handle();
+        self.pacing = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            if this
+                .update(cx, |this, cx| {
+                    this.pacing = None;
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            handle
+                .update(cx, |_, window, _| window.on_next_frame(|_, _| {}))
+                .ok();
+        }));
+    }
+
+    /// The Sonora icon, the welcome and the line under it saying what the screen is waiting on.
+    fn welcome(&self, status: SharedString, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let title = t!("login-welcome-title");
         div()
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
+            .child(img(APP_ICON).size(ICON).mb_2())
+            .child(Label::new(title).title().heading("login-title", 1))
             .child(
                 div()
-                    .text_size(theme.text(Text::Small))
+                    .id("login-status")
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .text_center()
+                    .line_height(relative(LEADING))
+                    .text_size(theme.text(Text::Body))
                     .text_color(theme.muted_foreground)
-                    .child(t!("login-device-code", url = &url)),
+                    .child(status),
             )
-            .child(device_code(code, cx))
+    }
+
+    /// The providers as plain ghost buttons the width of the card: the mark, muted until the
+    /// pointer brings out its brand, the name with a hint when it says little alone, and what a
+    /// click does. The list scrolls inside the card when the window is too short for it and fades
+    /// at whichever end has more.
+    fn rows(
+        &self,
+        providers: &[ProviderInfo],
+        pending: bool,
+        waiting: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *cx.theme();
+        let count = providers.len();
+        let rows = providers.iter().enumerate().map(|(index, info)| {
+            let slug = info.slug;
+            let busy = waiting && info.pending;
+            let group = SharedString::from(format!("login-row-{slug}"));
+            let brand = ProviderMark::of(slug).brand(cx);
+            let mark = svg()
+                .path(icons::path(ProviderMark::of(slug).logo()))
+                .size(MARK)
+                .flex_none()
+                .text_color(theme.muted_foreground)
+                .group_hover(group.clone(), move |style| style.text_color(brand));
+            let detail = match busy {
+                true => t!("common-cancel"),
+                false => SignIn::offer(&info.options),
+            };
+            let hint = ProviderMark::of(slug)
+                .hint()
+                .map(|words| Hint::new(SharedString::from(format!("login-hint-{slug}")), words));
+            Button::new(SharedString::from(format!("login-{slug}")))
+                .group(group)
+                .leading(mark)
+                .label(info.name)
+                .when_some(hint, |this, hint| this.beside(hint))
+                .detail(detail)
+                .drill(cx)
+                .disabled(pending && !busy)
+                .aria_position_in_set(index + 1)
+                .aria_size_of_set(count)
+                .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
+                    this.hover(slug, *inside, window, cx)
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| match busy {
+                    true => this.abandon(cx),
+                    false => this.pick(slug, cx),
+                }))
+                .into_any_element()
+        });
+        // The list stands as tall as its rows, a definite height the scroller can fill, and gives
+        // way from there when the card runs out of room.
+        let tall = theme.metrics.list_row * count as f32 + ROW_GAP * count.saturating_sub(1) as f32;
+        div()
+            .id("login-providers")
+            .role(Role::List)
+            .aria_label(t!("login-providers"))
+            .flex()
+            .flex_col()
+            .h(tall)
+            .flex_shrink(1.)
+            .min_h_0()
+            .child(
+                Scroller::new("login-providers-scroll", &self.scrollbar)
+                    .fade_ends(FADE)
+                    .flex()
+                    .flex_col()
+                    .gap(ROW_GAP)
+                    .px_3()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// A rule with "or" in its middle, between the providers and the offline button.
+    fn divider(&self, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .child(div().flex_1().child(Separator::horizontal()))
+            .child(
+                div()
+                    .text_size(theme.text(Text::Tiny))
+                    .text_color(theme.muted_foreground)
+                    .child(t!("login-or")),
+            )
+            .child(div().flex_1().child(Separator::horizontal()))
+    }
+
+    /// Plays only the music folders, without any streaming account. With no folder chosen yet
+    /// it asks for one first, and a cancelled picker leaves the screen as it was.
+    fn offline(&self, pending: bool, cx: &mut Context<Self>) -> Button {
+        Button::new("login-offline")
+            .label(t!("login-offline-use"))
+            .icon(crate::shared::blend::LOCAL_MARK)
+            .outline()
+            .w_full()
+            .disabled(pending)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.acted(cx);
+                match this.session.read(cx).local_paths().is_empty() {
+                    true => crate::shared::local::choose_offline_folder(|_| {}, cx),
+                    false => this.session.update(cx, |session, cx| session.use_local(cx)),
+                }
+            }))
     }
 
     fn url_prompt(&self, url: String) -> impl IntoElement {
@@ -349,11 +430,140 @@ impl LoginView {
             })
     }
 
-    fn account_modal(
+    /// The choice of sign-in methods, for a provider that has more than one, the same dialog
+    /// the settings page puts up.
+    fn choice_prompt(
         &self,
-        accounts: Vec<AccountChoice>,
+        slug: &'static str,
+        provider: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = *cx.theme();
+        let pending = self.session.read(cx).is_pending();
+        let info = self
+            .session
+            .read(cx)
+            .providers()
+            .find(|info| info.slug == slug);
+        let web_sign_in = info.as_ref().is_some_and(|info| info.web_sign_in);
+        let buttons = SignIn::offered(&info.map(|info| info.options).unwrap_or_default(), false)
+            .into_iter()
+            .flat_map(|method| {
+                self.method_buttons(slug, provider, method, web_sign_in, pending, cx)
+            })
+            .collect::<Vec<_>>();
+
+        Modal::new(
+            "login-sign-in-prompt",
+            t!("login-choose-title", provider = provider),
+        )
+        .w(DIALOG)
+        .close_button()
+        .detail(t!("login-choose-detail", provider = provider))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_3()
+                .w_full()
+                .min_h(theme.metrics.control * CHOICES)
+                .children(
+                    buttons
+                        .into_iter()
+                        .map(|button| div().w_full().child(button)),
+                ),
+        )
+        .on_dismiss(cx.listener(|this, _, _, cx| {
+            if this.choice_running {
+                this.abandon(cx);
+            }
+            this.close_choice(cx);
+        }))
+    }
+
+    /// The buttons that start one sign-in method. A cookie sign-in yields the browser window
+    /// only where a backend can draw one, and always the manual paste beside it.
+    fn method_buttons(
+        &self,
+        slug: &'static str,
+        provider: &'static str,
+        method: SignIn,
+        web_sign_in: bool,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut buttons = Vec::new();
+        if matches!(method, SignIn::Anonymous) {
+            buttons.push(
+                Button::new(SharedString::from(format!("sign-in-{slug}-guest")))
+                    .label(t!("login-guest-use"))
+                    .icon("icons/hat-glasses.svg")
+                    .outline()
+                    .disabled(pending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choice_running = true;
+                        this.start(slug, SignIn::Anonymous, cx);
+                    }))
+                    .into_any_element(),
+            );
+            return buttons;
+        }
+        let manual = matches!(method, SignIn::Secret);
+        if !manual || web_sign_in {
+            let id = match &method {
+                SignIn::Secret => format!("sign-in-{slug}-cookies"),
+                SignIn::Credentials { .. } => format!("sign-in-{slug}-server"),
+                _ => format!("sign-in-{slug}"),
+            };
+            buttons.push(
+                Button::new(SharedString::from(id))
+                    .label(t!("login-sign-in", provider = provider))
+                    .primary()
+                    .disabled(pending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choice_running = true;
+                        match &method {
+                            SignIn::Credentials { .. } => this.open_credentials(slug, cx),
+                            method => this.start(slug, method.clone(), cx),
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if manual {
+            buttons.push(
+                Button::new(SharedString::from(format!("sign-in-{slug}-cookies-manual")))
+                    .label(t!("login-connect-cookies"))
+                    .secondary()
+                    .disabled(pending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choice_running = true;
+                        this.start_manual(slug, provider, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        buttons
+    }
+
+    /// The code a device sign-in is waiting on. Closing the dialog cancels the sign-in.
+    fn code_prompt(&self, code: String, url: String, cx: &mut Context<Self>) -> impl IntoElement {
+        Modal::new("login-code-prompt", t!("login-device-code", url = &url))
+            .w(DIALOG)
+            .close_button()
+            .detail(t!("login-authorizing"))
+            .child(device_code(code, cx))
+            .action(
+                Button::new("login-cancel-code")
+                    .ghost()
+                    .label(t!("common-cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| this.abandon(cx))),
+            )
+            .on_dismiss(cx.listener(|this, _, _, cx| this.abandon(cx)))
+    }
+
+    fn account_modal(&self, accounts: AccountChoices, cx: &mut Context<Self>) -> impl IntoElement {
         AccountPicker::new(accounts)
             .on_pick(cx.listener(|this, id: &SharedString, _, cx| {
                 this.acted(cx);
@@ -365,25 +575,10 @@ impl LoginView {
     }
 
     fn credentials_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Modal::new("server-prompt", t!("login-server-title"))
-            .w(px(560.))
-            .detail(t!("login-server-detail"))
-            .child(self.server.clone())
-            .child(self.username.clone())
-            .child(self.password.clone())
-            .action(
-                Button::new("cancel-server")
-                    .ghost()
-                    .label(t!("common-cancel"))
-                    .on_click(cx.listener(|this, _, _, cx| this.abandon_credentials(cx))),
-            )
-            .action(
-                Button::new("submit-server")
-                    .label(t!("login-server-submit"))
-                    .primary()
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_credentials(cx))),
-            )
-            .on_dismiss(cx.listener(|this, _, _, cx| this.abandon_credentials(cx)))
+        CredentialsPrompt::new(&self.credentials)
+            .provider(self.credentials_for.unwrap_or("subsonic"))
+            .on_submit(cx.listener(|this, _, _, cx| this.submit_credentials(cx)))
+            .on_cancel(cx.listener(|this, _, _, cx| this.abandon_credentials(cx)))
     }
 
     fn secret_prompt(
@@ -399,24 +594,19 @@ impl LoginView {
 }
 
 impl Render for LoginView {
-    fn render(
-        &mut self,
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))] window: &mut Window,
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))] _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.session.read(cx).state().clone();
         let pending = self.session.read(cx).is_pending();
-        let providers: Vec<state::ProviderInfo> = self.session.read(cx).providers().collect();
-        let guest = providers
-            .iter()
-            .filter(|info| {
-                info.options
-                    .iter()
-                    .any(|option| matches!(option, SignIn::Anonymous))
-            })
-            .map(|info| info.slug)
-            .next();
+        // the sign-in screen offers each provider once, through the account that is signing in or
+        // failed to, else the first one listed
+        let mut providers: Vec<ProviderInfo> = Vec::new();
+        for info in self.session.read(cx).providers() {
+            match providers.iter().position(|shown| shown.kind == info.kind) {
+                Some(at) if info.pending || info.error.is_some() => providers[at] = info,
+                Some(_) => {}
+                None => providers.push(info),
+            }
+        }
         let manual_secret = self.manual_secret.filter(|_| {
             matches!(
                 &state,
@@ -425,49 +615,27 @@ impl Render for LoginView {
         });
         let waiting = match &state {
             SessionState::Authorizing(prompt) => {
-                manual_secret.is_none() && !matches!(prompt, Some(SignInPrompt::Accounts(_)))
+                manual_secret.is_none() && !matches!(prompt, Some(SignInPrompt::Accounts(..)))
             }
             _ => false,
         };
-        let tabs = providers
-            .iter()
-            .enumerate()
-            .map(|(index, info)| {
-                Button::new(SharedString::from(format!("login-tab-{}", info.slug)))
-                    .label(SharedString::from(info.name))
-                    .small()
-                    .ghost()
-                    .selected(index == self.tab)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.acted(cx);
-                        this.tab = index;
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
-        let column = providers.into_iter().nth(self.tab).map(|info| Column {
-            slug: info.slug,
-            name: info.name,
-            options: info.options,
-            web_sign_in: info.web_sign_in,
-            disabled: pending,
-            cancel: waiting && info.pending,
-        });
-
-        let failure = match &state {
-            SessionState::Failed(failure) => Some(failure.clone()),
-            _ => None,
-        };
+        if self.choice_running && !pending {
+            self.choosing = None;
+            self.choice_running = false;
+        }
 
         let status = match &state {
-            SessionState::SignedOut => t!("login-signed-out"),
+            SessionState::SignedOut
+            | SessionState::Offline(_)
+            | SessionState::Failed(_)
+            | SessionState::Authorizing(Some(SignInPrompt::Accounts(_))) => {
+                t!("login-welcome-detail")
+            }
             SessionState::Restoring => t!("login-restoring"),
-            SessionState::Authorizing(Some(SignInPrompt::Accounts(_))) => t!("login-signed-out"),
+
             SessionState::Authorizing(_) => t!("login-authorizing"),
             SessionState::SignedIn(profile) => t!("login-signed-in", name = &profile.display_name),
-            SessionState::Offline(_) | SessionState::Failed(_) => t!("login-signed-out"),
         };
-
         let prompt = match &state {
             SessionState::Authorizing(prompt) => prompt.clone(),
             _ => None,
@@ -476,83 +644,112 @@ impl Render for LoginView {
             Some(SignInPrompt::Accounts(accounts)) => Some(accounts.clone()),
             _ => None,
         };
-        let code = match prompt {
-            Some(SignInPrompt::Code { code, url }) => Some((code, url)),
+        let code = match &prompt {
+            Some(SignInPrompt::Code { code, url }) => Some((code.clone(), url.clone())),
             _ => None,
         };
-        let url = match &state {
-            SessionState::Authorizing(Some(SignInPrompt::Url(url))) => Some(url.clone()),
+        let url = match prompt {
+            Some(SignInPrompt::Url(url)) => Some(url),
             _ => None,
         };
 
+        // only one dialog is ever up: a prompt the sign-in raised hides the choice behind it
+        let taken = accounts.is_some()
+            || code.is_some()
+            || manual_secret.is_some()
+            || self.credentials_for.is_some();
+        let choosing = self.choosing.filter(|_| !taken);
+        let failure = providers.iter().find_map(|info| info.error.clone());
+
         let theme = *cx.theme();
         let asking = self.usage.read(cx).asking();
-        let orphan = asking && guest.is_none();
+        let lamp = match self.hovered {
+            Some(slug) => ProviderMark::of(slug).brand(cx),
+            None => self.lamp,
+        };
+        let animates = ui::motion::animates(cx);
+        match animates {
+            true => self.pace(lamp, window, cx),
+            false => {
+                self.glow = f32::from(u8::from(self.hovered.is_some()));
+                self.lamp = lamp;
+            }
+        }
+        let time = match animates {
+            true => self.started.elapsed().as_secs_f32(),
+            false => 0.,
+        };
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let radius: Option<Pixels> = None;
 
-        div()
-            .relative()
+        let card = div()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
             .gap_6()
-            .size_full()
-            .when_some(radius, |this, radius| this.rounded_b(radius))
+            .w(CARD)
+            .min_h_0()
+            .max_h_full()
+            .p_8()
+            .rounded(ui::corners(theme.radius))
+            .border_1()
+            .border_color(theme.border.opacity(0.7))
+            .bg(theme.background.opacity(0.62))
+            .backdrop_blur(FROST)
+            .shadow_lg()
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .child("Sonora")
-                            .text_size(theme.text(Text::Display))
-                            .font_weight(FontWeight::BOLD),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(560.))
-                            .text_center()
-                            .text_size(theme.text(Text::Body))
-                            .text_color(theme.muted_foreground)
-                            .child(status),
-                    ),
+                    .gap_3()
+                    .child(self.welcome(status, cx))
+                    .when_some(failure, |this, failure| {
+                        this.child(crate::shared::trouble::trouble(failure, true, cx))
+                    })
+                    .when_some(url, |this, url| this.child(self.url_prompt(url))),
             )
-            .when_some(failure, |this, failure| {
-                this.child(crate::shared::trouble::trouble(failure, true))
+            .child(self.rows(&providers, pending, waiting, cx))
+            .child(div().flex_none().child(self.divider(cx)))
+            .child(div().flex_none().child(self.offline(pending, cx)));
+
+        let backdrop = Lattice::new(POOLS.map(|(h, s, l, a)| hsla(h, s, l, a)))
+            .stage(Hsla {
+                a: 1.,
+                ..theme.background
             })
-            .when_some(code, |this, (code, url)| {
-                this.child(self.code_prompt(code, url, cx).into_any_element())
-            })
-            .when_some(url, |this, url| this.child(self.url_prompt(url)))
-            .child(TabBar::new("login-providers").flex_none().items(tabs))
-            .when_some(column, |this, column| this.child(self.column(column, cx)))
-            .when_some(guest, |this, slug| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .w(COLUMN)
-                        .child(self.guest_mode(slug, pending, cx))
-                        .child(
-                            div()
-                                .text_center()
-                                .text_size(theme.text(Text::Small))
-                                .text_color(theme.muted_foreground)
-                                .child(t!("login-guest-detail")),
-                        )
-                        .when(asking, |this| this.child(self.consent(cx))),
-                )
-            })
-            .when(orphan, |this| this.child(self.consent(cx)))
+            .lamp(self.lamp)
+            .glow(self.glow_at, self.glow)
+            .time(time)
+            .when_some(radius, |this, radius| this.corner_radius(radius));
+
+        div()
+            .id("login")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .when_some(radius, |this, radius| this.rounded(radius))
+            .child(div().absolute().inset_0().child(backdrop))
+            // The card never runs past the window: it shrinks to fit, and its provider list scrolls.
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .size_full()
+                    .p(theme.metrics.pad)
+                    .pt(theme.metrics.title_bar)
+                    .child(card)
+                    .when(asking, |this| {
+                        this.child(div().flex_none().child(self.consent(cx)))
+                    }),
+            )
             .when_some(manual_secret, |this, (slug, provider)| {
                 this.child(self.secret_prompt(slug, provider, cx).into_any_element())
             })
@@ -561,6 +758,12 @@ impl Render for LoginView {
             })
             .when_some(accounts, |this, accounts| {
                 this.child(self.account_modal(accounts, cx).into_any_element())
+            })
+            .when_some(code, |this, (code, url)| {
+                this.child(self.code_prompt(code, url, cx).into_any_element())
+            })
+            .when_some(choosing, |this, (slug, provider)| {
+                this.child(self.choice_prompt(slug, provider, cx).into_any_element())
             })
     }
 }

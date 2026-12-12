@@ -2,30 +2,29 @@ use std::rc::Rc;
 
 use crate::chrome::Chrome;
 use crate::shared::menus::{Item, ItemMenu};
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, MouseDownEvent, Pixels, Point, Render, ScrollHandle,
-    WeakEntity, Window, div, px,
+    WeakEntity, Window, div,
 };
 use i18n::t;
 use music::GenreItem;
-use state::{Home, Network, Playback, SessionState, Sonora};
-use ui::{ActiveTheme as _, Lazy, Mode, Popup, Scrollbar, Scroller};
+use state::{Home, Network, Playback, Sonora};
+use ui::{ActiveTheme as _, Lazy, Mode, Popup, Scrollbar, Steady};
 
-use crate::shared::cells;
+use crate::shared::page::Page;
 use crate::shared::picks::{Picks, Shape};
 use crate::shared::shelves::Shelves;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
-
-const STEADY: Pixels = px(0.5);
 
 pub(crate) struct HomeView {
     home: Entity<Home>,
     playback: Entity<Playback>,
     playback_status: PlaybackStatus,
     shelves: Entity<Shelves>,
-    width: Pixels,
+    width: Steady,
     quick_picks: Pager,
     scrollbar: Entity<Scrollbar>,
     /// The submenu state of a track's context menu.
@@ -72,14 +71,12 @@ impl HomeView {
         let library = Sonora::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
 
-        let shelves = cx.new(|_| Shelves::new("home-shelf", me, playback.clone()));
+        let shelves = cx.new(|_| Shelves::new("home-shelf", playback.clone()));
         cx.observe(&shelves, |_, _, cx| cx.notify()).detach();
 
         let current_playback = playback_status(&playback, cx);
         cx.observe(&playback, |this, playback, cx| {
-            let current = playback_status(&playback, cx);
-            if this.playback_status != current {
-                this.playback_status = current;
+            if this.playback_status.changed(&playback, cx) {
                 cx.notify();
             }
         })
@@ -90,7 +87,7 @@ impl HomeView {
             playback,
             playback_status: current_playback,
             shelves,
-            width: Pixels::ZERO,
+            width: Steady::default(),
             quick_picks: Pager::default(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
             menus,
@@ -116,21 +113,13 @@ impl HomeView {
         home.is_loading(cx) || home.is_feeding()
     }
 
-    /// The Quick picks deck, headed by the name of the account it was drawn from. It is the
-    /// one deck on the page: what the provider lists as played lately and its picks after
-    /// them, a skeleton while they are on their way.
+    /// The Quick picks deck, the one deck on the page: what the provider lists as played lately
+    /// and its picks after them, a skeleton while they are on their way.
     fn quick_picks(&mut self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let items = self.home.read(cx).quick_picks();
         let shape = Shape::new(width, items.len());
         let pages = shape.pages;
         let page = self.quick_picks.fit(shape.columns, shape.pages);
-        let name = match self.home.read(cx).is_local(cx) {
-            true => None,
-            false => match Sonora::global(cx).session.read(cx).state() {
-                SessionState::SignedIn(profile) => Some(profile.display_name.clone()),
-                _ => None,
-            },
-        };
         let opened = items.clone();
         let home = cx.entity().downgrade();
 
@@ -138,9 +127,6 @@ impl HomeView {
             .title("home-quick-picks")
             .vacancy("home-quick-picks-empty")
             .loading(self.home.read(cx).is_loading(cx))
-            .when_some(name.filter(|name| !name.is_empty()), |deck, name| {
-                deck.eyebrow(name)
-            })
             .on_previous(cx.listener(|this, _, _, cx| {
                 this.quick_picks.page = this.quick_picks.page.saturating_sub(1);
                 this.context_menu = None;
@@ -162,6 +148,9 @@ impl HomeView {
     /// failed otherwise. Asking for the feed again is the retry, and it starts the pauses
     /// between tries over.
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.home.read(cx).is_local(cx) {
+            return None;
+        }
         let reason = match Network::lost(cx) {
             true => None,
             false => Some(self.home.read(cx).error()?.to_owned()),
@@ -186,15 +175,29 @@ impl HomeView {
 
 impl Render for HomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = Sonora::global(cx).session.read(cx);
+        if session.local_only() && session.local_paths().is_empty() && !session.scanning() {
+            return div()
+                .size_full()
+                .child(crate::shared::local::unconfigured("home-local-folder", cx))
+                .into_any_element();
+        }
         if let Some(failure) = self.failure(cx) {
-            return div().size_full().child(failure).into_any_element();
+            return div()
+                .id("home-failure")
+                .role(Role::Alert)
+                .size_full()
+                .child(failure)
+                .into_any_element();
         }
 
-        let theme = *cx.theme();
-        let available = cells::content_width(window, theme.metrics.inset * 2., cx);
-        if (available - self.width).abs() >= STEADY {
-            self.width = available;
-        }
+        let inset = cx.theme().metrics.inset;
+        // The side padding sits on whole pixels, so Quick picks and the shelves under it are
+        // laid out from one width and end on the same pixel at either side.
+        let sides = Chrome::snapped_sides(inset, window, cx);
+        let available =
+            (Chrome::content(window, cx) - (sides.left + sides.right)).max(ui::MIN_CONTENT);
+        self.width.follow(available);
         let context_menu = self.context_menu.clone().map(|(item, position)| {
             let menu = item.menu(&self.menus, self.playback.clone(), false, cx);
             Popup::new(position, menu).on_close(cx.listener(|this, _, _, cx| {
@@ -209,23 +212,25 @@ impl Render for HomeView {
         });
         let sections = self.home.read(cx).sections();
         let feeding = self.home.read(cx).is_feeding();
-        let width = self.width;
+        let width = self.width.get();
         let shelves = self
             .shelves
             .update(cx, |shelves, cx| match sections.is_empty() && feeding {
-                true => shelves.pending(width, cx),
+                true => shelves.pending(width, window, cx),
                 false => vec![shelves.render(sections, Mode::Grid, width, window, cx)],
             });
 
-        crate::chrome::edge_fade(Scroller::new("home-page", &self.scrollbar), false, cx)
-            .bottom_inset(crate::chrome::Chrome::bottom(cx))
-            .p(theme.metrics.inset)
+        Page::new("home-page", &self.scrollbar)
+            .hold()
+            .snapped()
+            .side(inset)
+            .py(inset)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_8()
-                    .child(picks)
+                    .child(ui::held("home-quick-picks", picks))
                     .children(shelves),
             )
             .when_some(context_menu, |this, menu| this.child(menu))

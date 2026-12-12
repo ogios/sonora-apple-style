@@ -1,19 +1,18 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, ClickEvent, ElementId, Entity, MouseDownEvent, Pixels, SharedString, Window, div};
+use gpui::{App, ClickEvent, Entity, MouseDownEvent, Pixels, SharedString, Window, div};
 use music::{GenreItem, Track};
 use state::Playback;
-use ui::{ActiveTheme as _, Button, Card, Reveal, eyebrow, heading, snapped, vacant};
+use ui::{ActiveTheme as _, Card, Label, snapped};
 
 use crate::shared::cards;
+use crate::shared::shelves::{PagedHead, PagingClick};
 use crate::shared::track_card::{ContextHandler, StartHandler, TrackCard};
 
 const ROWS: usize = 5;
 const MAX_COLUMNS: usize = 3;
 const MIN_COLUMN_WIDTH: Pixels = gpui::px(280.);
-
-type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 pub(crate) fn column_count(width: Pixels) -> usize {
     ((width / MIN_COLUMN_WIDTH).floor().max(1.) as usize).min(MAX_COLUMNS)
@@ -56,12 +55,12 @@ impl Rows {
     }
 }
 
-/// A framed deck of list rows in up to three columns, paged with the arrows in its head.
+/// A deck of list rows in up to three columns, framed together under a title and paged with the
+/// arrows beside it.
 #[derive(IntoElement)]
 pub(crate) struct Picks {
     id: &'static str,
     title: &'static str,
-    eyebrow: Option<SharedString>,
     vacancy: &'static str,
     rows: Rows,
     playback: Entity<Playback>,
@@ -69,8 +68,8 @@ pub(crate) struct Picks {
     page: usize,
     detailed: bool,
     loading: bool,
-    on_previous: Option<ClickHandler>,
-    on_next: Option<ClickHandler>,
+    on_previous: Option<PagingClick>,
+    on_next: Option<PagingClick>,
     on_context_menu: Option<ContextHandler>,
     on_start: Option<StartHandler>,
 }
@@ -86,7 +85,6 @@ impl Picks {
         Self {
             id,
             title: "",
-            eyebrow: None,
             vacancy: "",
             rows: Rows::Tracks(tracks),
             playback,
@@ -113,7 +111,6 @@ impl Picks {
         Self {
             id,
             title: "",
-            eyebrow: None,
             vacancy: "",
             rows: Rows::Mixed(items),
             playback,
@@ -130,12 +127,6 @@ impl Picks {
 
     pub(crate) fn title(mut self, key: &'static str) -> Self {
         self.title = key;
-        self
-    }
-
-    /// The small line over the title, already worded: a key looked up at render, or a name.
-    pub(crate) fn eyebrow(mut self, label: impl Into<SharedString>) -> Self {
-        self.eyebrow = Some(label.into());
         self
     }
 
@@ -158,7 +149,7 @@ impl Picks {
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_previous = Some(Rc::new(handler));
+        self.on_previous = Some(Box::new(handler));
         self
     }
 
@@ -166,7 +157,7 @@ impl Picks {
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_next = Some(Rc::new(handler));
+        self.on_next = Some(Box::new(handler));
         self
     }
 
@@ -200,125 +191,51 @@ impl RenderOnce for Picks {
         let on_context_menu = self.on_context_menu;
         let on_start = self.on_start;
 
-        // Under Liquid Glass the shelf is Cider's: no frame at all, a bold title with a chevron
-        // after it, and round glass arrows across from it.
-        let liquid = ui::liquid(cx);
-        let arrow = |button: Button| match liquid {
-            true => button.secondary().size(theme.metrics.control).px_0(),
-            false => button.small().outline(),
-        };
-
         div()
             .w_full()
             .flex()
             .flex_col()
-            .when(!liquid, |this| {
-                this.overflow_hidden()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-            })
             .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .gap_4()
-                    .when(!liquid, |this| {
-                        this.px_4()
-                            .pt_4()
-                            .pb_3()
-                            .border_b_1()
-                            .border_color(theme.border)
-                    })
-                    .when(liquid, |this| this.pb_2())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0()
-                            .children(
-                                self.eyebrow
-                                    .filter(|_| !liquid)
-                                    .map(|label| eyebrow(label, cx)),
-                            )
-                            .child(match liquid {
-                                true => div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_size(theme.text(ui::Text::Large))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(i18n::lookup(self.title, None))
-                                    .child(
-                                        gpui::svg()
-                                            .path(icons::path("icons/chevron-right.svg"))
-                                            .size(theme.text(ui::Text::Large))
-                                            .text_color(theme.muted_foreground),
-                                    ),
-                                false => heading(i18n::lookup(self.title, None), cx),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .pb_1()
-                            .child(
-                                arrow(Button::new(SharedString::from(format!("{id}-previous"))))
-                                    .icon("icons/chevron-left.svg")
-                                    .tooltip("common-previous")
-                                    .disabled(empty || page == 0)
-                                    .when_some(on_previous, |button, handler| {
-                                        button.on_click(move |event, window, cx| {
-                                            handler(event, window, cx)
-                                        })
-                                    }),
-                            )
-                            .child(
-                                arrow(Button::new(SharedString::from(format!("{id}-next"))))
-                                    .icon("icons/chevron-right.svg")
-                                    .tooltip("common-next")
-                                    .disabled(empty || page + 1 >= shape.pages)
-                                    .when_some(on_next, |button, handler| {
-                                        button.on_click(move |event, window, cx| {
-                                            handler(event, window, cx)
-                                        })
-                                    }),
-                            ),
+                PagedHead::new(id, i18n::lookup(self.title, None))
+                    .pb_3()
+                    .arrows(
+                        (empty || page == 0, on_previous),
+                        (empty || page + 1 >= shape.pages, on_next),
                     ),
             )
             .when(barren, |this| {
-                this.child(vacant(i18n::lookup(self.vacancy, None), cx))
+                let vacancy = i18n::lookup(self.vacancy, None);
+                this.child(
+                    Label::new(vacancy)
+                        .vacant()
+                        .spoken(SharedString::from(format!("{id}-vacancy"))),
+                )
             })
             .when(!barren, |this| {
                 this.child(
                     div()
                         .flex()
                         .gap_2()
-                        .when_else(liquid, |this| this.gap_6(), |this| this.p_2())
+                        .p_2()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
                         .when_else(
                             empty,
                             |this| {
                                 this.children((0..shape.columns).map(|column| {
-                                    column_shell(column, theme.border, liquid).children(
-                                        (0..ROWS).map(|slot| {
-                                            let place = column * ROWS + slot;
-                                            ui::reveal::waiting(&reveal_id(id, place), cx);
-                                            skeleton(id, place)
-                                        }),
+                                    column_shell(column, theme.border).children(
+                                        (0..ROWS).map(|slot| skeleton(id, column * ROWS + slot)),
                                     )
                                 }))
                             },
                             |this| {
                                 this.children((0..shape.columns).map(|column| {
-                                    column_shell(column, theme.border, liquid).children(
-                                        (0..ROWS).map(|slot| {
-                                            let spot = column * ROWS + slot;
-                                            let place = start + spot;
+                                    column_shell(column, theme.border).children((0..ROWS).map(
+                                        |slot| {
+                                            let place = start + column * ROWS + slot;
 
-                                            let shown = match &rows {
+                                            match &rows {
                                                 Rows::Tracks(tracks) if place < tracks.len() => {
                                                     TrackCard::new(
                                                         id,
@@ -342,6 +259,8 @@ impl RenderOnce for Picks {
                                                         &self.playback,
                                                         cx,
                                                     )
+                                                    .aria_position_in_set(place + 1)
+                                                    .aria_size_of_set(items.len())
                                                     .when_some(context, |card, handler| {
                                                         card.menu(move |event, window, cx| {
                                                             handler(place, event, window, cx)
@@ -351,16 +270,9 @@ impl RenderOnce for Picks {
                                                 }
 
                                                 _ => div().flex_none().h(row).into_any_element(),
-                                            };
-                                            Reveal::new(
-                                                reveal_id(id, spot),
-                                                Some(shown),
-                                                move |_, _| skeleton(id, spot).into_any_element(),
-                                            )
-                                            .order(column + slot)
-                                            .w_full()
-                                        }),
-                                    )
+                                            }
+                                        },
+                                    ))
                                 }))
                             },
                         ),
@@ -369,26 +281,21 @@ impl RenderOnce for Picks {
     }
 }
 
-fn column_shell(column: usize, border: gpui::Hsla, liquid: bool) -> gpui::Div {
+/// One column of rows, parted from the column before it by a rule.
+fn column_shell(column: usize, border: gpui::Hsla) -> gpui::Div {
     div()
         .flex()
         .flex_1()
         .min_w_0()
         .flex_col()
         .gap_1()
-        .when(column > 0 && !liquid, |this| {
+        .when(column > 0, |this| {
             this.border_l_1().border_color(border).pl_2()
         })
 }
 
-fn skeleton(id: &'static str, place: usize) -> impl IntoElement {
+fn skeleton(id: &'static str, place: usize) -> Card {
     Card::skeleton((id, place))
-}
-
-/// Where the card at `place` among the shown ones is remembered as it crosses in from its
-/// skeleton.
-fn reveal_id(id: &'static str, place: usize) -> ElementId {
-    ElementId::NamedInteger(SharedString::from(format!("{id}-reveal")), place as u64)
 }
 
 #[cfg(test)]

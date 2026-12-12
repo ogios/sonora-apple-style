@@ -1,22 +1,29 @@
 use std::cell::RefCell;
+use std::mem;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, EntityId, ListState, Pixels, Point, ScrollHandle, SpringConfig, SpringState, Window,
-    point, px,
+    App, EntityId, Global, ListState, Pixels, Point, ScrollHandle, SpringConfig, SpringState,
+    Window, point, px,
 };
 
 use crate::snapped;
 
 /// A scroll position that can be animated by the shared glide controller.
 pub trait ScrollPosition: Clone + 'static {
+    /// Whether `offset` reads back exactly what `set_offset` wrote, so that any other change
+    /// was made by someone else, such as a `Hold` keeping content in place as it reflows.
+    const EXACT: bool = false;
+
     fn offset(&self) -> Point<Pixels>;
     fn set_offset(&self, offset: Point<Pixels>);
     fn max_offset(&self) -> Point<Pixels>;
 }
 
 impl ScrollPosition for ScrollHandle {
+    const EXACT: bool = true;
+
     fn offset(&self) -> Point<Pixels> {
         ScrollHandle::offset(self)
     }
@@ -45,6 +52,9 @@ const HERTZ: f32 = 180.;
 const STALL: Duration = Duration::from_millis(64);
 const REST: Pixels = px(0.5);
 const SPRING_REST: Pixels = px(0.05);
+/// How long a requested frame may take before the glide asks for another, in case the window
+/// never delivered the first and the glide would otherwise wait on it forever.
+const LOST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct Drift {
@@ -53,9 +63,16 @@ struct Drift {
     velocity: Point<f32>,
     gliding: bool,
     springing: bool,
-    armed: bool,
+    /// When the frame the glide waits on was requested, while one is outstanding.
+    armed: Option<Instant>,
+    /// Counts the frames the glide requested, so a late one that was asked for again runs once.
+    ticket: u64,
     eased: Option<f32>,
     beat: Option<Instant>,
+    /// The offset the glide last wrote or started from. A step or aim that finds the scroll
+    /// somewhere else carries the glide along by as much, so a hold that kept content in place
+    /// mid-glide is not undone.
+    placed: Option<Point<Pixels>>,
 }
 
 #[derive(Clone)]
@@ -102,6 +119,14 @@ impl Glide {
         }
     }
 
+    /// Asks again for a frame a glide under way has waited on for longer than `LOST`. A render
+    /// calls it, so a glide whose frame went missing carries on without new input.
+    pub fn revive(&self, scroll: &impl ScrollPosition, window: &mut Window) {
+        if self.drift.borrow().gliding {
+            self.schedule_frame(scroll, window);
+        }
+    }
+
     pub fn nudge(&self, scroll: &impl ScrollPosition, window: &mut Window) {
         {
             let mut drift = self.drift.borrow_mut();
@@ -117,16 +142,21 @@ impl Glide {
             drift.springing = false;
             drift.velocity = Point::default();
             drift.eased = None;
+            drift.placed = Some(drift.shown);
             scroll.set_offset(drift.shown);
         }
         self.schedule_frame(scroll, window);
     }
 
-    pub fn aim(&self, scroll: &impl ScrollPosition, to: Point<Pixels>, window: &mut Window) {
+    pub fn aim<S: ScrollPosition>(&self, scroll: &S, to: Point<Pixels>, window: &mut Window) {
         {
             let mut drift = self.drift.borrow_mut();
-            if !drift.gliding {
-                drift.shown = scroll.offset();
+            match drift.gliding {
+                true => drift.carry(scroll),
+                false => {
+                    drift.shown = scroll.offset();
+                    drift.placed = Some(drift.shown);
+                }
             }
             drift.target = held(to, scroll);
             drift.gliding = true;
@@ -155,9 +185,11 @@ impl Glide {
         scroll.set_offset(landed);
     }
 
-    pub fn stop_spring(&self, scroll: &impl ScrollPosition) -> bool {
+    /// Stops a glide under way where the scroll stands now, for input that places the view
+    /// itself. Returns whether there was one to stop.
+    pub fn stop(&self, scroll: &impl ScrollPosition) -> bool {
         let mut drift = self.drift.borrow_mut();
-        if !drift.springing {
+        if !drift.gliding {
             return false;
         }
         drift.shown = scroll.offset();
@@ -168,6 +200,12 @@ impl Glide {
         drift.beat = None;
         drift.eased = None;
         true
+    }
+
+    /// Whether a glide is still under way. It stays true until the spring or ease has landed
+    /// on its target, the creep through the last fraction of a pixel included.
+    pub fn gliding(&self) -> bool {
+        self.drift.borrow().gliding
     }
 
     pub fn goal(&self, scroll: &impl ScrollPosition) -> Point<Pixels> {
@@ -189,35 +227,48 @@ impl Glide {
     }
 
     fn schedule_frame(&self, scroll: &impl ScrollPosition, window: &mut Window) {
-        {
+        let ticket = {
             let mut drift = self.drift.borrow_mut();
-            if drift.armed {
+            let now = Instant::now();
+            if drift
+                .armed
+                .is_some_and(|asked| now.duration_since(asked) < LOST)
+            {
                 return;
             }
-            drift.armed = true;
-        }
+            drift.armed = Some(now);
+            drift.ticket = drift.ticket.wrapping_add(1);
+            drift.ticket
+        };
 
         let glide = self.clone();
         let scroll = scroll.clone();
-        window.on_next_frame(move |window, cx| glide.step(&scroll, window, cx));
+        window.on_next_frame(move |window, cx| glide.step(ticket, &scroll, window, cx));
     }
 
-    fn step(&self, scroll: &impl ScrollPosition, window: &mut Window, cx: &mut App) {
+    fn step<S: ScrollPosition>(&self, ticket: u64, scroll: &S, window: &mut Window, cx: &mut App) {
         let landed = {
             let mut drift = self.drift.borrow_mut();
-            drift.armed = false;
+            if drift.ticket != ticket {
+                return;
+            }
+            drift.armed = None;
             if !drift.gliding {
                 return;
             }
+            drift.carry(scroll);
 
             let now = Instant::now();
             let elapsed = drift
                 .beat
                 .replace(now)
                 .map(|beat| now.duration_since(beat).min(STALL))
-                .unwrap_or(Duration::from_secs_f32(1. / HERTZ));
-            let target = held(drift.target, scroll);
+                .unwrap_or_else(|| Duration::from_secs_f32(1. / HERTZ));
             let springing = drift.springing;
+            let target = match springing {
+                true => landing(drift.target, scroll, window),
+                false => held(drift.target, scroll),
+            };
             let settled = if springing {
                 let spring = self.spring.expect("a springing glide has a spring");
                 let x = spring.step(
@@ -266,16 +317,88 @@ impl Glide {
         };
 
         scroll.set_offset(landed);
+        self.drift.borrow_mut().placed = Some(landed);
         match self.watched {
-            Some(view) => cx.notify(view),
+            Some(view) => {
+                mark_scrolling(cx);
+                cx.notify(view);
+            }
             None => window.refresh(),
         }
-        self.schedule_frame(scroll, window);
+        // A glide that has landed asks for no frame, since the next would find nothing to do.
+        if self.drift.borrow().gliding {
+            self.schedule_frame(scroll, window);
+        }
     }
+}
+
+impl Drift {
+    /// Carries the glide along by as far as something else moved the scroll since the glide last
+    /// wrote it, and takes the scroll where it is now as the glide's own.
+    fn carry<S: ScrollPosition>(&mut self, scroll: &S) {
+        if !S::EXACT {
+            return;
+        }
+        let Some(placed) = self.placed else {
+            return;
+        };
+        let now = scroll.offset();
+        let moved = now - placed;
+        self.shown += moved;
+        self.target += moved;
+        self.placed = Some(now);
+    }
+}
+
+/// Set while the notifies of a scroll are being delivered.
+#[derive(Default)]
+struct Scrolling(bool);
+
+impl Global for Scrolling {}
+
+/// Tells observers that the notifies about to be delivered are the work of a scroll. The mark
+/// lasts until the effects queued so far have been delivered, so a later change of the view is
+/// never taken for scrolling.
+pub(crate) fn mark_scrolling(cx: &mut App) {
+    let marked = &mut cx.default_global::<Scrolling>().0;
+    if mem::replace(marked, true) {
+        return;
+    }
+    cx.defer(|cx| cx.defer(|cx| cx.global_mut::<Scrolling>().0 = false));
+}
+
+/// Whether the notify an observer is handling was caused by a scroll. An observer of a scrolled
+/// view that only cares about the view's own state can leave such a notify alone.
+pub fn scrolling(cx: &App) -> bool {
+    cx.try_global::<Scrolling>()
+        .is_some_and(|scrolling| scrolling.0)
 }
 
 fn grid(at: Point<Pixels>, window: &Window) -> Point<Pixels> {
     point(snapped(at.x, window), snapped(at.y, window))
+}
+
+/// Where a spring heading for `at` comes to rest: the nearest whole device pixel the scroll can
+/// reach. The offset a spring leaves behind is drawn rounded, so a rest between pixels would jump
+/// to one on the frame the spring lets go.
+fn landing(at: Point<Pixels>, scroll: &impl ScrollPosition, window: &Window) -> Point<Pixels> {
+    let (at, reach, scale) = (held(at, scroll), scroll.max_offset(), window.scale_factor());
+    point(
+        pixel_within(at.x, reach.x, scale),
+        pixel_within(at.y, reach.y, scale),
+    )
+}
+
+/// The whole device pixel nearest an offset that already lies between `-reach` and zero, rounded
+/// inward when the nearest one lies past `-reach`.
+fn pixel_within(offset: Pixels, reach: Pixels, scale: f32) -> Pixels {
+    let device = offset.as_f32() * scale;
+    let nearest = device.round();
+    let pixel = match nearest < -reach.max(Pixels::ZERO).as_f32() * scale {
+        true => device.ceil(),
+        false => nearest,
+    };
+    px(pixel / scale)
 }
 
 fn held(at: Point<Pixels>, scroll: &impl ScrollPosition) -> Point<Pixels> {
@@ -285,4 +408,18 @@ fn held(at: Point<Pixels>, scroll: &impl ScrollPosition) -> Point<Pixels> {
         at.x.clamp(-reach.x.max(Pixels::ZERO), Pixels::ZERO),
         at.y.clamp(-reach.y.max(Pixels::ZERO), Pixels::ZERO),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spring_rests_on_the_nearest_device_pixel_it_can_reach() {
+        // -70.8 lies on -88.5 device pixels at a scale of 1.25
+        assert_eq!(pixel_within(px(-70.8), px(500.), 1.25), px(-71.2));
+        assert_eq!(pixel_within(px(-70.4), px(500.), 1.25), px(-70.4));
+        assert_eq!(pixel_within(px(-10.6), px(10.6), 1.), px(-10.));
+        assert_eq!(pixel_within(px(0.), px(0.), 2.), px(0.));
+    }
 }

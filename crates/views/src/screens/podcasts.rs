@@ -1,27 +1,25 @@
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, App, Context, Entity, Pixels, Render, ScrollHandle, SharedString, Window, div,
-};
+use gpui::{App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
 use music::{PodcastScope, Track};
 use router::{Destination, navigate};
 use state::{Io, Playback, PodcastDetail, Podcasts, Sonora};
 use ui::{
-    ActiveTheme as _, Button, Card, Listing as _, Scrollbar, Scroller, TabBar, TableDelegate,
-    TableEvent, TableState, Text, table, vacant,
+    ActiveTheme as _, Button, Card, Label, Listing as _, Scrollbar, TabBar, TableDelegate,
+    TableEvent, TableState, Text,
 };
 
-use crate::chrome::{Chrome, Searchable, Toolbar, Tooled};
+use crate::chrome::{Chrome, Searchable, Tool, Toolbar, Tooled};
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::text::holds;
 use crate::shared::tracks::{EPISODE_COLUMNS, TrackSource, Tracks};
-use crate::shared::{cells, page, trouble};
+use crate::shared::{blend::Joined, page::Page, tracks::TrackTable as _, trouble};
 
 /// The account's podcast collections, with independent lists and a playable voice table.
 pub(crate) struct PodcastsView {
     podcasts: Entity<Podcasts>,
     playback: Entity<Playback>,
-    width: Pixels,
+
     scrollbar: Entity<Scrollbar>,
     table: Entity<TableState<TrackSource>>,
     toolbar: Entity<Toolbar>,
@@ -31,8 +29,8 @@ pub(crate) struct PodcastsView {
 struct LibraryEpisodes(Entity<Podcasts>);
 
 impl Tracks for LibraryEpisodes {
-    fn tracks<'a>(&self, cx: &'a App) -> &'a [Track] {
-        self.0.read(cx).tracks()
+    fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
+        self.0.read(cx).tracks().into()
     }
 
     fn is_loading(&self, cx: &App) -> bool {
@@ -48,7 +46,7 @@ impl PodcastsView {
         let podcasts = cx.new(|cx| Podcasts::new(session, Io::global(cx), cx));
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
-        let scroll = scrollbar.read(cx).scroll().clone();
+
         let width = ui::MIN_CONTENT;
         let table = cx.new(|cx| {
             let menu = cx.new(|_| Scrollbar::inset().watching(id));
@@ -61,7 +59,7 @@ impl PodcastsView {
             )
             .episodes()
             .table(cx.weak_entity());
-            TableState::new(TableDelegate::new(source, width, cx), cx).follow(scroll)
+            TableState::new(TableDelegate::new(source, width, cx), cx).follow(&scrollbar, cx)
         });
         cx.observe(&podcasts, |this, _, cx| {
             this.table.rebuild(cx);
@@ -74,12 +72,8 @@ impl PodcastsView {
         })
         .detach();
         cx.subscribe(&table, |this, _, event, cx| match event {
-            TableEvent::DoubleClicked(display) => {
-                page::play(&this.table, &this.playback, *display, cx)
-            }
-            TableEvent::Activated(display) => {
-                page::play_or_toggle(&this.table, &this.playback, *display, cx)
-            }
+            TableEvent::DoubleClicked(display) => this.table.play(*display, cx),
+            TableEvent::Activated(display) => this.table.play_or_toggle(*display, cx),
             _ => {}
         })
         .detach();
@@ -88,7 +82,6 @@ impl PodcastsView {
         Self {
             podcasts,
             playback,
-            width,
             scrollbar,
             table,
             toolbar: Toolbar::searchable(&cx.entity(), cx),
@@ -148,16 +141,11 @@ impl PodcastsView {
 }
 
 impl Render for PodcastsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.table.claim(cx);
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
-        let under = Chrome::under_bar(window, cx);
-        page::resize(&self.table, &mut self.width, inset, window, cx);
-        let scroll = self.scrollbar.read(cx).scroll().clone();
-        let viewport = page::viewport(&scroll, inset, window);
-        self.table
-            .update(cx, |table, _| table.set_viewport(viewport));
+
         let podcasts = self.podcasts.read(cx);
         let scope = podcasts.scope();
         let loading = podcasts.is_loading();
@@ -202,13 +190,11 @@ impl Render for PodcastsView {
             .when(voices, |hero| {
                 hero.actions(HeroPlayButton::listed(
                     "play-library-voices",
-                    t!("podcast-play"),
                     &self.table,
                     self.playback.clone(),
                 ))
             });
         let header = div()
-            .px(inset)
             .child(hero)
             .child(div().py(theme.metrics.pad).child(self.tabs(cx)))
             .child(
@@ -230,46 +216,33 @@ impl Render for PodcastsView {
                     cx,
                 ))
             });
-        div().relative().size_full().child(
-            div()
-                .absolute()
-                .top(-under)
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .child(
-                    crate::chrome::edge_fade(
-                        Scroller::new("podcasts-page", &self.scrollbar),
-                        voices,
-                        cx,
+        div().size_full().child(
+            Page::new("podcasts-page", &self.scrollbar)
+                .pt(inset)
+                .pb(inset)
+                .child(header)
+                .when(voices && !failed, |this| this.table(&self.table))
+                .when(empty, |this| {
+                    this.child(Label::new(caption).vacant().status("podcasts-empty"))
+                })
+                .when(has_more, |this| {
+                    this.child(
+                        div().flex().justify_center().p(theme.metrics.pad).child(
+                            Button::new("load-podcast-collection")
+                                .outline()
+                                .label(match (loading, reason.is_some()) {
+                                    (true, _) => t!("podcasts-loading"),
+                                    (_, true) => t!("podcasts-load-retry"),
+                                    _ => t!("podcasts-load-more"),
+                                })
+                                .disabled(loading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.podcasts
+                                        .update(cx, |podcasts, cx| podcasts.load_more(cx))
+                                })),
+                        ),
                     )
-                    .bottom_inset(Chrome::bottom(cx))
-                    .pt(inset + under)
-                    .pb(inset)
-                    .child(header)
-                    .when(voices && !failed, |this| {
-                        this.child(table(&self.table).mx(cells::table_gutter(cx)))
-                    })
-                    .when(empty, |this| this.child(vacant(caption, cx)))
-                    .when(has_more, |this| {
-                        this.child(
-                            div().flex().justify_center().p(theme.metrics.pad).child(
-                                Button::new("load-podcast-collection")
-                                    .outline()
-                                    .label(match (loading, reason.is_some()) {
-                                        (true, _) => t!("podcasts-loading"),
-                                        (_, true) => t!("podcasts-load-retry"),
-                                        _ => t!("podcasts-load-more"),
-                                    })
-                                    .disabled(loading)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.podcasts
-                                            .update(cx, |podcasts, cx| podcasts.load_more(cx))
-                                    })),
-                            ),
-                        )
-                    }),
-                ),
+                }),
         )
     }
 }
@@ -291,7 +264,7 @@ impl Tooled for PodcastsView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, _cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, _cx: &App) -> Vec<Tool> {
         Vec::new()
     }
 }
@@ -299,8 +272,8 @@ impl Tooled for PodcastsView {
 struct EpisodeTracks(Entity<PodcastDetail>);
 
 impl Tracks for EpisodeTracks {
-    fn tracks<'a>(&self, cx: &'a App) -> &'a [Track] {
-        self.0.read(cx).tracks()
+    fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
+        self.0.read(cx).tracks().into()
     }
 
     fn is_loading(&self, cx: &App) -> bool {
@@ -313,7 +286,7 @@ impl Tracks for EpisodeTracks {
 pub(crate) struct PodcastView {
     detail: Entity<PodcastDetail>,
     playback: Entity<Playback>,
-    width: Pixels,
+
     scrollbar: Entity<Scrollbar>,
     table: Entity<TableState<TrackSource>>,
     toolbar: Entity<Toolbar>,
@@ -325,7 +298,7 @@ impl PodcastView {
         let detail = cx.new(|cx| PodcastDetail::new(session, Io::global(cx), cx));
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
-        let scroll = scrollbar.read(cx).scroll().clone();
+
         let width = ui::MIN_CONTENT;
         let table = cx.new(|cx| {
             let menu = cx.new(|_| Scrollbar::inset().watching(id));
@@ -338,7 +311,7 @@ impl PodcastView {
             )
             .episodes()
             .table(cx.weak_entity());
-            TableState::new(TableDelegate::new(source, width, cx), cx).follow(scroll)
+            TableState::new(TableDelegate::new(source, width, cx), cx).follow(&scrollbar, cx)
         });
         cx.observe(&detail, |this, _, cx| {
             this.table.rebuild(cx);
@@ -353,19 +326,14 @@ impl PodcastView {
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&table, |this, _, event, cx| match event {
-            TableEvent::DoubleClicked(display) => {
-                page::play(&this.table, &this.playback, *display, cx)
-            }
-            TableEvent::Activated(display) => {
-                page::play_or_toggle(&this.table, &this.playback, *display, cx)
-            }
+            TableEvent::DoubleClicked(display) => this.table.play(*display, cx),
+            TableEvent::Activated(display) => this.table.play_or_toggle(*display, cx),
             _ => {}
         })
         .detach();
         Self {
             detail,
             playback,
-            width,
             scrollbar,
             table,
             toolbar: Toolbar::searchable(&cx.entity(), cx),
@@ -386,21 +354,9 @@ impl PodcastView {
 }
 
 impl Render for PodcastView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.table.claim(cx);
         let theme = *cx.theme();
-        let under = Chrome::under_bar(window, cx);
-        page::resize(
-            &self.table,
-            &mut self.width,
-            theme.metrics.inset,
-            window,
-            cx,
-        );
-        let scroll = self.scrollbar.read(cx).scroll().clone();
-        let viewport = page::viewport(&scroll, theme.metrics.inset, window);
-        self.table
-            .update(cx, |table, _| table.set_viewport(viewport));
 
         let detail = self.detail.read(cx);
         if detail.podcast().is_none()
@@ -441,66 +397,50 @@ impl Render for PodcastView {
             .pending(pending)
             .actions(HeroPlayButton::listed(
                 "play-episodes",
-                t!("podcast-play"),
                 &self.table,
                 self.playback.clone(),
             ));
 
-        div().relative().size_full().child(
-            div()
-                .absolute()
-                .top(-under)
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .child(
-                    crate::chrome::edge_fade(
-                        Scroller::new("podcast-page", &self.scrollbar),
-                        true,
-                        cx,
+        div().size_full().child(
+            Page::new("podcast-page", &self.scrollbar)
+                .pt(theme.metrics.inset)
+                .pb(theme.metrics.inset)
+                .child(div().child(hero).when(!description.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .py(theme.metrics.pad)
+                            .text_color(theme.muted_foreground)
+                            .child(description),
                     )
-                    .bottom_inset(Chrome::bottom(cx))
-                    .pt(theme.metrics.inset + under)
-                    .pb(theme.metrics.inset)
-                    .child(div().px(theme.metrics.inset).child(hero).when(
-                        !description.is_empty(),
-                        |this| {
-                            this.child(
-                                div()
-                                    .py(theme.metrics.pad)
-                                    .text_color(theme.muted_foreground)
-                                    .child(description),
-                            )
-                        },
-                    ))
-                    .child(table(&self.table).mx(cells::table_gutter(cx)))
-                    .when(empty, |this| {
-                        this.child(vacant(
-                            match self.table.filtering(cx) {
-                                true => t!("library-no-matches"),
-                                false => t!("podcast-empty"),
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(has_more, |this| {
-                        this.child(
-                            div().flex().justify_center().p(theme.metrics.pad).child(
-                                Button::new("load-episodes")
-                                    .outline()
-                                    .label(match (loading, error) {
-                                        (true, _) => t!("podcast-loading"),
-                                        (_, true) => t!("podcast-load-retry"),
-                                        _ => t!("podcast-load-more"),
-                                    })
-                                    .disabled(loading)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.detail.update(cx, |detail, cx| detail.load_more(cx));
-                                    })),
-                            ),
-                        )
-                    }),
-                ),
+                }))
+                .table(&self.table)
+                .when(empty, |this| {
+                    this.child(
+                        Label::new(match self.table.filtering(cx) {
+                            true => t!("library-no-matches"),
+                            false => t!("podcast-empty"),
+                        })
+                        .vacant()
+                        .status("podcast-empty"),
+                    )
+                })
+                .when(has_more, |this| {
+                    this.child(
+                        div().flex().justify_center().p(theme.metrics.pad).child(
+                            Button::new("load-episodes")
+                                .outline()
+                                .label(match (loading, error) {
+                                    (true, _) => t!("podcast-loading"),
+                                    (_, true) => t!("podcast-load-retry"),
+                                    _ => t!("podcast-load-more"),
+                                })
+                                .disabled(loading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.detail.update(cx, |detail, cx| detail.load_more(cx));
+                                })),
+                        ),
+                    )
+                }),
         )
     }
 }
@@ -521,7 +461,7 @@ impl Tooled for PodcastView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, _cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, _cx: &App) -> Vec<Tool> {
         Vec::new()
     }
 }

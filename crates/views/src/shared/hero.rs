@@ -1,72 +1,40 @@
 use std::rc::Rc;
 
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Axis, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels,
-    SharedString, Stateful, Window, div, px, relative,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Rems, SharedString, TextShadow, Window, div, px, relative, rems,
 };
 use i18n::t;
-use music::{Album, SharedTrack, Track};
+use music::{Album, Track, TrackId};
 use state::{Origin, Playback};
 use ui::{
-    ActiveTheme as _, Artwork, Banner, Button, ExplicitBadge, LEADING, Pin, Pinnable as _,
-    Skeleton, TableState, Text, Type, Typeset as _, upper,
+    ActiveTheme as _, Artwork, Badge, Button, Flight, LEADING, Label, MenuItem, Perch, Pin,
+    Pinnable as _, Skeleton, TableState, Tails as _, Text, Theme, Tipped as _,
 };
 
-use crate::shared::tracks::{self, TrackSource};
+use crate::shared::tracks::{TrackSource, TrackTable as _};
 
 /// How wide the skeleton bars of a pending hero reach, for the title, the meta line and the
 /// row of actions.
 const TITLE_SKELETON: Pixels = px(240.);
-/// Under Liquid Glass the hero's artwork stands this many times the cover size, and a wash of
-/// the cover's colour bleeds this far past the hero on every side, fading out below it, the way
-/// Apple Music tints the top of an album page. The page's own clip trims the bleed.
-const HERO_GROW: f32 = 1.35;
-const HERO_BLEED: Pixels = px(480.);
-const HERO_FADE: Pixels = px(160.);
-/// How strong the cover's colour is at the top of the wash.
-const HERO_WASH: f32 = 0.5;
-/// Where down the wash, from its top far above the hero to its foot below it, the colour
-/// starts to fade.
-const HERO_WASH_HOLD: f32 = 0.4;
-/// The fill, rim and vertical padding of a hero fact's pill under Liquid Glass.
-const CHIP_FILL: f32 = 0.08;
-const CHIP_RIM: f32 = 0.08;
-const CHIP_PAD_Y: f32 = 4.;
-/// How many times the theme's padding a hero fact's pill keeps on either side of its text.
-const CHIP_PAD_X: f32 = 1.5;
-/// Under Liquid Glass an artist hero stands at least this many times the grown artwork's
-/// height, and as tall as this share of the window, as Cider's does. Its picture reaches up to
-/// the top of the content sheet and `ARTIST_BLEED` past either side.
-const ARTIST_TALL: f32 = 1.6;
-const ARTIST_SHARE: f32 = 0.5;
-const ARTIST_BLEED: Pixels = px(160.);
-/// The picture is laid like a cover over the sheet's width at its own proportions, in a box
-/// `ARTIST_ASPECT` wide to high, but never shorter than `ARTIST_LEAST` of the hero. Where it is
-/// cut top and bottom, this share of the cut comes from above, so a face in the upper part of
-/// a portrait stays in.
-const ARTIST_FOCUS: f32 = 0.3;
-const ARTIST_ASPECT: f32 = 1.9;
-const ARTIST_LEAST: f32 = 0.75;
-/// The sharp picture stays whole down all but this share of its box and fades out over the
-/// rest, on a smooth falloff rather than at a line.
-const ARTIST_SOFTEN: f32 = 0.12;
-/// The picture's bottom colours run on below it before fading into the page. The stretched
-/// strip overlaps the picture by its source height so the two can crossfade without a seam.
-const ARTIST_EXTEND: Pixels = px(480.);
-const ARTIST_STRIP: Pixels = px(64.);
-/// The scrim behind an artist's name and buttons only: it covers this share of the hero from
-/// its foot and this share of the sheet's width from the left, at this strength where it is
-/// darkest, and fades out toward its top and right.
-const ARTIST_SCRIM_HIGH: f32 = 0.5;
-const ARTIST_SCRIM_WIDE: f32 = 0.6;
-const ARTIST_SCRIM: f32 = 0.35;
-/// How much larger than the display size an artist's name is set over its picture.
-const ARTIST_NAME: f32 = 1.45;
-/// How much of a round play button its glyph spans.
-const ROUND_GLYPH: f32 = 0.42;
 const META_SKELETON: Pixels = px(180.);
 const ACTION_SKELETON: Pixels = px(96.);
+/// The space between the cover and the text beside it.
+const COVER_GAP: Rems = rems(1.25);
+/// The blur of each shadow stacked under the hero's text over a banner. A tight one gives the
+/// shadow a core and a wider one softens its edge.
+const TEXT_SHADOW: [f32; 2] = [2., 8.];
+/// How much of the page colour the hero's text shadows carry.
+const TEXT_SHADOW_STRENGTH: f32 = 0.5;
+/// The room the title's clip leaves around its line, so the widest shadow fades out before the
+/// clip cuts it.
+const SHADOW_ROOM: Pixels = px(TEXT_SHADOW[1] * 2.);
+/// The space between the buttons in a row of hero actions.
+pub(crate) const ACTION_GAP: Rems = rems(0.5);
+/// The name a clickable hero cover is seen under, for the cover viewer to fly from and back to.
+pub(crate) const COVER_FLIGHT: &str = "hero-cover";
 
 /// One copyright line, with a © in front unless the provider already led it with © or ℗.
 pub(crate) fn copyright_notice(text: &str) -> SharedString {
@@ -79,47 +47,56 @@ pub(crate) fn copyright_notice(text: &str) -> SharedString {
 /// The notices an album page prints under its tracks: the provider's copyright lines, or the
 /// label behind ℗ when the provider names only that. Empty when it names neither.
 pub(crate) fn copyright_notices(album: &Album) -> Vec<SharedString> {
-    if !album.copyrights.is_empty() {
-        return album
-            .copyrights
-            .iter()
-            .map(|line| copyright_notice(line))
-            .collect();
+    let lines = album.copyright_lines();
+    if !lines.is_empty() {
+        return lines.into_iter().map(copyright_notice).collect();
     }
-    match album.label.trim() {
-        "" => Vec::new(),
-        label => vec![t!("album-label", label = label)],
+    match album.label_name() {
+        None => Vec::new(),
+        Some(label) => vec![t!("album-label", label = label)],
     }
 }
 
-pub(crate) fn release_date_label(value: &str) -> SharedString {
-    let parts: Vec<_> = value.split('-').collect();
-    if parts.len() != 3 {
-        return SharedString::from(value.to_owned());
-    }
-    let month = match parts[1] {
-        "01" => t!("month-1"),
-        "02" => t!("month-2"),
-        "03" => t!("month-3"),
-        "04" => t!("month-4"),
-        "05" => t!("month-5"),
-        "06" => t!("month-6"),
-        "07" => t!("month-7"),
-        "08" => t!("month-8"),
-        "09" => t!("month-9"),
-        "10" => t!("month-10"),
-        "11" => t!("month-11"),
-        "12" => t!("month-12"),
-        _ => return SharedString::from(value.to_owned()),
+pub(crate) fn release_date_label(value: music::ReleaseDate) -> SharedString {
+    let (year, month, day) = value.parts();
+    let year = format!("{year:04}");
+    let month = match month {
+        Some(1) => t!("month-1"),
+        Some(2) => t!("month-2"),
+        Some(3) => t!("month-3"),
+        Some(4) => t!("month-4"),
+        Some(5) => t!("month-5"),
+        Some(6) => t!("month-6"),
+        Some(7) => t!("month-7"),
+        Some(8) => t!("month-8"),
+        Some(9) => t!("month-9"),
+        Some(10) => t!("month-10"),
+        Some(11) => t!("month-11"),
+        Some(12) => t!("month-12"),
+        _ => return SharedString::from(year),
     };
-    let day = parts[2].trim_start_matches('0');
-
-    t!("date-full", month = &month, day = day, year = parts[0])
+    match day {
+        Some(day) => t!(
+            "date-full",
+            month = &month,
+            day = day.to_string(),
+            year = year
+        ),
+        None => t!("date-month-year", month = &month, year = year),
+    }
 }
 
+/// The line of facts under a hero title, joined by bullets. Its text items reach screen readers
+/// as labels, while an element item has to name itself.
 #[derive(IntoElement, Default)]
 pub(crate) struct HeroMetaStrip {
-    items: Vec<AnyElement>,
+    items: Vec<MetaItem>,
+}
+
+/// One fact on a `HeroMetaStrip`.
+enum MetaItem {
+    Text(SharedString),
+    Element(AnyElement),
 }
 
 impl HeroMetaStrip {
@@ -128,13 +105,12 @@ impl HeroMetaStrip {
     }
 
     pub(crate) fn text(mut self, text: impl Into<SharedString>) -> Self {
-        self.items
-            .push(div().flex_none().child(text.into()).into_any_element());
+        self.items.push(MetaItem::Text(text.into()));
         self
     }
 
     pub(crate) fn item(mut self, item: impl IntoElement) -> Self {
-        self.items.push(item.into_any_element());
+        self.items.push(MetaItem::Element(item.into_any_element()));
         self
     }
 }
@@ -151,27 +127,14 @@ impl RenderOnce for HeroMetaStrip {
             .text_size(theme.text(Text::Small))
             .text_color(theme.muted_foreground);
 
-        // Under Liquid Glass each fact stands on its own small pill, the way Apple Music chips
-        // an album's genre, year and length, rather than running in a bulleted line.
-        if ui::liquid(cx) {
-            let chip = theme.foreground.opacity(CHIP_FILL);
-            let rim = theme.foreground.opacity(CHIP_RIM);
-            return strip.gap_2().children(self.items.into_iter().map(|item| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .px(theme.metrics.pad * CHIP_PAD_X)
-                    .py(px(CHIP_PAD_Y))
-                    .rounded_full()
-                    .bg(chip)
-                    .border_1()
-                    .border_color(rim)
-                    .child(item)
-            }));
-        }
-
         for (index, item) in self.items.into_iter().enumerate() {
+            let item = match item {
+                MetaItem::Text(text) => Label::new(text)
+                    .spoken(("hero-meta", index))
+                    .flex_none()
+                    .into_any_element(),
+                MetaItem::Element(item) => item,
+            };
             strip = strip.child(
                 div()
                     .flex()
@@ -187,88 +150,87 @@ impl RenderOnce for HeroMetaStrip {
     }
 }
 
+/// The tracks ready to play, or a collection to load when its button is pressed.
 enum Listing {
     Owned(Vec<Track>),
     Listed(Entity<TableState<TrackSource>>),
+    Origin(Option<Origin>),
 }
 
 impl Listing {
-    fn first(&self, cx: &App) -> Option<usize> {
+    fn can_start(&self, cx: &App) -> bool {
         match self {
-            Self::Owned(tracks) => tracks.iter().position(|track| track.playable),
-            Self::Listed(table) => tracks::first_playable(table, cx),
+            Self::Owned(tracks) => tracks.iter().any(|track| track.playable),
+            Self::Listed(table) => table.first_playable(cx).is_some(),
+            Self::Origin(origin) => origin.is_some(),
         }
     }
 
-    fn holds(&self, id: &str, cx: &App) -> bool {
+    fn holds(&self, id: &TrackId, cx: &App) -> bool {
         match self {
-            Self::Owned(tracks) => tracks.iter().any(|track| track.id.as_deref() == Some(id)),
-            Self::Listed(table) => tracks::holds(table, id, cx),
-        }
-    }
-
-    fn queue(&self, cx: &App) -> Vec<SharedTrack> {
-        match self {
-            Self::Owned(tracks) => tracks.iter().cloned().map(SharedTrack::from).collect(),
-            Self::Listed(table) => tracks::ordered_shared(table, cx),
+            Self::Owned(tracks) => tracks.iter().any(|track| track.id.as_ref() == Some(id)),
+            Self::Listed(table) => table.holds(id, cx),
+            Self::Origin(_) => false,
         }
     }
 
     fn whence(&self, cx: &App) -> Option<Origin> {
         match self {
             Self::Owned(_) => None,
-            Self::Listed(table) => tracks::whence(table, cx),
+            Self::Listed(table) => table.whence(cx),
+            Self::Origin(origin) => origin.clone(),
+        }
+    }
+
+    /// Loads a collection on demand or starts the tracks already held by the page.
+    fn start(&self, playback: &mut Playback, shuffle: bool, cx: &mut Context<Playback>) {
+        let tracks = match self {
+            Self::Origin(origin) => {
+                if let Some(origin) = origin.clone() {
+                    match shuffle {
+                        true => playback.shuffle_origin(origin, cx),
+                        false => playback.play_origin(origin, cx),
+                    }
+                }
+                return;
+            }
+            Self::Owned(tracks) => tracks.clone(),
+            Self::Listed(table) => table.ordered(cx),
+        };
+        let from = self.whence(cx);
+        match shuffle {
+            true => playback.shuffle_any(tracks, from, cx),
+            false => playback.start_any(tracks, from, cx),
         }
     }
 }
 
+/// A page's Play or Shuffle button, using loaded tracks or an origin fetched on demand.
 #[derive(IntoElement)]
 pub(crate) struct HeroPlayButton {
     id: ElementId,
-    label: SharedString,
     listing: Listing,
-    from: Option<Origin>,
     shuffled: bool,
-    collection: bool,
-    /// The side of a round, icon-only button, as the play button over an artist's picture is.
-    round: Option<Pixels>,
     playback: Entity<Playback>,
 }
 
 impl HeroPlayButton {
     pub(crate) fn new(
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
         tracks: Vec<Track>,
         playback: Entity<Playback>,
     ) -> Self {
         Self {
             id: id.into(),
-            label: label.into(),
             listing: Listing::Owned(tracks),
-            from: None,
             shuffled: false,
-            collection: false,
-            round: None,
             playback,
         }
     }
 
-    /// Draws the button as a round glyph `side` across, without its label.
-    pub(crate) fn round(mut self, side: Pixels) -> Self {
-        self.round = Some(side);
-        self
-    }
-
-    pub(crate) fn from(mut self, origin: Option<Origin>) -> Self {
-        self.from = origin;
-        self
-    }
-
-    /// Fetches the collection named by `from` through Playback when pressed. The button
-    /// follows the transport state of that collection's origin.
-    pub(crate) fn collection(mut self) -> Self {
-        self.collection = true;
+    /// Fetches the whole collection on press instead of playing only the page's loaded rows.
+    pub(crate) fn load_origin(mut self, origin: Option<Origin>) -> Self {
+        self.listing = Listing::Origin(origin);
         self
     }
 
@@ -281,7 +243,7 @@ impl HeroPlayButton {
     ) -> Self {
         Self {
             shuffled: true,
-            ..Self::new(id, SharedString::default(), tracks, playback)
+            ..Self::new(id, tracks, playback)
         }
     }
 
@@ -293,55 +255,64 @@ impl HeroPlayButton {
     ) -> Self {
         Self {
             shuffled: true,
-            ..Self::listed(id, SharedString::default(), table, playback)
+            ..Self::listed(id, table, playback)
         }
     }
 
     pub(crate) fn listed(
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
         table: &Entity<TableState<TrackSource>>,
         playback: Entity<Playback>,
     ) -> Self {
         Self {
             id: id.into(),
-            label: label.into(),
             listing: Listing::Listed(table.clone()),
-            from: None,
             shuffled: false,
-            collection: false,
-            round: None,
             playback,
         }
     }
 
-    fn shuffle_button(self, cx: &App) -> Button {
-        let disabled = match self.collection {
-            true => self.from.is_none(),
-            false => self.listing.first(cx).is_none(),
-        };
-        let collection = self.collection;
+    /// The labels the Play button switches between. They are kept short and its width fits the
+    /// wider of them, so the buttons beside it stay put as playback starts and stops.
+    fn labels() -> [SharedString; 2] {
+        [t!("common-play"), t!("play-pause")]
+    }
+
+    /// How wide the button draws, the same whatever its label says.
+    pub(crate) fn width(&self, window: &Window) -> Pixels {
+        match self.shuffled {
+            true => Button::width(std::iter::empty::<SharedString>(), window),
+            false => Button::width(Self::labels(), window),
+        }
+    }
+
+    /// The shuffle as a menu item, for a hero whose Shuffle button folded into its overflow
+    /// menu.
+    pub(crate) fn shuffle_item(self, cx: &App) -> MenuItem {
+        let disabled = !self.listing.can_start(cx);
         let listing = self.listing;
-        let from = self.from;
+        let playback = self.playback;
+
+        MenuItem::new("hero-shuffle", t!("player-shuffle"))
+            .icon("icons/shuffle.svg")
+            .when(disabled, MenuItem::disabled)
+            .on_click(move |_, _, cx| {
+                playback.update(cx, |playback, cx| listing.start(playback, true, cx));
+            })
+    }
+
+    fn shuffle_button(self, cx: &App) -> Button {
+        let disabled = !self.listing.can_start(cx);
+        let listing = self.listing;
         let playback = self.playback;
 
         Button::new(self.id)
             .icon("icons/shuffle.svg")
-            .tooltip("play-shuffle")
+            .tooltip("player-shuffle")
             .outline()
             .disabled(disabled)
             .on_click(move |_, _, cx| {
-                let queued = listing.queue(cx);
-                let from = from.clone().or_else(|| listing.whence(cx));
-                playback.update(cx, |playback, cx| match collection {
-                    true => {
-                        if let Some(from) = from {
-                            playback.set_shuffle(true, cx);
-                            playback.play_origin(from, cx);
-                        }
-                    }
-                    false => playback.shuffle_any_shared(queued, from, cx),
-                });
+                playback.update(cx, |playback, cx| listing.start(playback, true, cx));
             })
     }
 }
@@ -353,67 +324,36 @@ impl RenderOnce for HeroPlayButton {
         }
         let playing = {
             let playback = self.playback.read(cx);
-            match self.collection {
-                true => self
-                    .from
-                    .as_ref()
-                    .and_then(|from| playback.playing_from(from, cx)),
-                false => {
-                    let current = playback.track().and_then(|track| track.id.as_deref());
-                    current
-                        .filter(|current| self.listing.holds(current, cx))
-                        .and_then(|_| playback.control())
-                }
+            match self.listing.whence(cx) {
+                Some(origin) => playback.playing_from(&origin, cx),
+                None => playback
+                    .track()
+                    .and_then(|track| track.id.as_ref())
+                    .filter(|current| self.listing.holds(current, cx))
+                    .and_then(|_| playback.control()),
             }
         };
+        let [play, pause] = Self::labels();
+        let reserve = [play.clone(), pause.clone()];
         let (label, icon) = match playing {
-            Some(true) => (t!("play-pause"), "icons/pause.svg"),
-            Some(false) => (t!("play-resume"), "icons/play.svg"),
-            None => (self.label, "icons/play.svg"),
+            Some(true) => (pause, "icons/pause-filled.svg"),
+            Some(false) | None => (play, "icons/play-filled.svg"),
         };
-        let disabled = match self.collection {
-            true => self.from.is_none(),
-            false => self.listing.first(cx).is_none(),
-        };
-        let collection = self.collection;
+        let disabled = !self.listing.can_start(cx);
         let listing = self.listing;
-        let from = self.from;
         let playback = self.playback;
 
-        let round = self.round;
         div().flex().child(
             Button::new(self.id)
-                .map(|button| match round {
-                    Some(side) => button
-                        .size(side)
-                        .px_0()
-                        .glyph(side * ROUND_GLYPH)
-                        .when_some(playing, |button, playing| {
-                            button.tooltip(match playing {
-                                true => "play-pause",
-                                false => "play-resume",
-                            })
-                        }),
-                    None => button.label(label),
-                })
+                .label(label)
+                .reserve(reserve)
                 .icon(icon)
                 .primary()
                 .disabled(disabled)
                 .on_click(move |_, _, cx| {
                     playback.update(cx, |playback, cx| match playing {
                         Some(_) => playback.toggle_play(cx),
-                        None => {
-                            let queued = listing.queue(cx);
-                            let from = from.clone().or_else(|| listing.whence(cx));
-                            match collection {
-                                true => {
-                                    if let Some(from) = from {
-                                        playback.play_origin(from, cx);
-                                    }
-                                }
-                                false => playback.start_any_shared(queued, from, cx),
-                            }
-                        }
+                        None => listing.start(playback, false, cx),
                     });
                 }),
         )
@@ -421,13 +361,18 @@ impl RenderOnce for HeroPlayButton {
 }
 
 type DragStart = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+type CoverHandler = dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static;
+type CoverClick = Box<CoverHandler>;
 
 #[derive(IntoElement)]
 pub(crate) struct PageHero {
     id: ElementId,
     title: SharedString,
     cover: Option<String>,
+    cover_preview: Option<String>,
     fallback: Option<SharedString>,
+    /// A glyph laid over the cover, see [`PageHero::glyph`].
+    glyph: Option<SharedString>,
     accent: bool,
     eyebrow: Option<SharedString>,
     meta: Option<AnyElement>,
@@ -435,8 +380,11 @@ pub(crate) struct PageHero {
     circle: bool,
     explicit: bool,
     drag_start: Option<DragStart>,
+    cover_click: Option<CoverClick>,
+    cover_away: bool,
     pin: Option<Pin>,
     pending: bool,
+    shadowed: bool,
 }
 
 impl PageHero {
@@ -445,7 +393,9 @@ impl PageHero {
             id: id.into(),
             title: title.into(),
             cover: None,
+            cover_preview: None,
             fallback: None,
+            glyph: None,
             accent: false,
             eyebrow: None,
             meta: None,
@@ -453,9 +403,17 @@ impl PageHero {
             circle: false,
             explicit: false,
             drag_start: None,
+            cover_click: None,
+            cover_away: false,
             pin: None,
             pending: false,
+            shadowed: false,
         }
+    }
+
+    /// The width a hero `width` wide leaves beside its cover for the title and the actions.
+    pub(crate) fn room(width: Pixels, window: &Window, cx: &App) -> Pixels {
+        width - cx.theme().metrics.cover - COVER_GAP.to_pixels(window.rem_size())
     }
 
     pub(crate) fn pin(mut self, pin: Option<Pin>) -> Self {
@@ -473,6 +431,40 @@ impl PageHero {
 
     pub(crate) fn cover(mut self, cover: Option<String>) -> Self {
         self.cover = cover;
+        self
+    }
+
+    /// Makes the cover a button that opens it, named and announced as View cover.
+    pub(crate) fn on_cover_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.cover_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Leaves the clickable cover undrawn while the cover viewer shows it, so the viewer's copy
+    /// reads as this one lifted off the page and set back down.
+    /// Keeps the available cover visible until the replacement has decoded.
+    pub(crate) fn cover_preview(mut self, preview: Option<String>) -> Self {
+        self.cover_preview = preview.filter(|url| Some(url) != self.cover.as_ref());
+        self
+    }
+
+    pub(crate) fn cover_away(mut self, away: bool) -> Self {
+        self.cover_away = away;
+        self
+    }
+
+    /// The corner radius of the hero cover, which a cover flying to or from it eases towards.
+    pub(crate) fn cover_radius(theme: &Theme) -> Pixels {
+        theme.radius * 1.5
+    }
+
+    /// Marks the cover with `icon` under a veil while it shows a picture, as a folder's does
+    /// over the cover of a playlist inside it.
+    pub(crate) fn glyph(mut self, icon: impl Into<SharedString>) -> Self {
+        self.glyph = Some(icon.into());
         self
     }
 
@@ -511,6 +503,13 @@ impl PageHero {
         self
     }
 
+    /// Lays a shadow in the page colour under the eyebrow, the title and the meta, so they stay
+    /// legible over a banner behind the hero. Without blurs the text goes without.
+    pub(crate) fn shadowed(mut self) -> Self {
+        self.shadowed = true;
+        self
+    }
+
     /// Draws the cover, title, meta line and actions as skeletons while the page has nothing
     /// to fill them with yet. The eyebrow stays, since it names the kind of page.
     pub(crate) fn pending(mut self, pending: bool) -> Self {
@@ -520,329 +519,204 @@ impl PageHero {
 }
 
 impl RenderOnce for PageHero {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // The hero is remembered by its id as it crosses in from its skeleton, and always
-        // stands in the same holder, so the crossing never moves the page under it.
-        let reveal =
-            ElementId::NamedInteger(SharedString::from(format!("hero-reveal-{}", self.id)), 0);
-        let holder = div().relative().flex_none();
-        if self.pending {
-            ui::reveal::waiting(&reveal, cx);
-            let eyebrow = self.eyebrow.map(|eyebrow| eyebrow_label(eyebrow, cx));
-            return holder.child(hero_skeleton(self.circle, eyebrow, cx).id(self.id));
-        }
-        let crossing = ui::reveal::crossing(&reveal, 0, window, cx);
-        let circle = self.circle;
-        let bleed = ui::liquid(cx) && circle && self.cover.is_some();
-        holder
-            .child(
-                self.shown(window, cx)
-                    .when_some(crossing, |hero, progress| {
-                        // The reveal's translated layer clips anything beyond the hero's box.
-                        // A full-bleed picture must keep reaching above and below it as it fades.
-                        match bleed {
-                            true => hero.opacity(ui::ease_out_cubic(progress)),
-                            false => ui::reveal::arriving(hero, progress),
-                        }
-                    }),
-            )
-            .when_some(crossing, |this, progress| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .opacity(ui::reveal::lingering(progress))
-                        .child(hero_skeleton(circle, None::<AnyElement>, cx)),
-                )
-            })
-    }
-}
-
-/// The cover, title, meta line and actions as skeletons, under `eyebrow` if there is one.
-fn hero_skeleton(circle: bool, eyebrow: Option<impl IntoElement>, cx: &App) -> Div {
-    let theme = cx.theme();
-    let art = theme.metrics.cover;
-    div()
-        .flex()
-        .flex_none()
-        .items_end()
-        .gap_5()
-        .pb_6()
-        .child(
-            Skeleton::new()
-                .flex_none()
-                .size(art)
-                .rounded(theme.radius * 1.5)
-                .when(circle, |skeleton| skeleton.rounded_full()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .h(art)
-                .justify_end()
-                .gap_3()
-                .line_height(relative(LEADING))
-                .children(eyebrow)
-                .child(
-                    Skeleton::new()
-                        .w(TITLE_SKELETON)
-                        .h(theme.text(Text::Display)),
-                )
-                .child(Skeleton::new().w(META_SKELETON).h(theme.metrics.pad))
-                .child(Skeleton::new().w(ACTION_SKELETON).h(theme.metrics.control)),
-        )
-}
-
-impl PageHero {
-    /// The hero with its cover, title, meta line and actions in place.
-    fn shown(self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
+
         let art = theme.metrics.cover;
         let drag_start = self.drag_start.map(Rc::from);
         let starter = drag_start.clone();
-
-        // The wash takes the cover's lead colour once the artwork cache has read it.
-        let liquid = ui::liquid(cx);
-        let wash = self
-            .cover
-            .as_deref()
-            .filter(|_| liquid)
-            .and_then(|cover| ui::cover_palette(cover, cx))
-            .and_then(|palette| palette.primary.or(palette.secondary));
-        let art = match liquid {
-            true => art * HERO_GROW,
-            false => art,
-        };
-        // Under Liquid Glass an artist's picture fills the top of the page edge to edge and
-        // dissolves into it, as Apple Music's artist pages do, instead of sitting in a circle.
-        let bleed = liquid && self.circle && self.cover.is_some();
-        let rise = artist_rise(window, cx);
-        let tall = match bleed {
-            true => (art * ARTIST_TALL).max(window.viewport_size().height * ARTIST_SHARE - rise),
-            false => art * ARTIST_TALL,
-        };
-        let backdrop = bleed.then(|| artist_backdrop(self.cover.clone(), tall, rise, window, cx));
-        let wash = wash.filter(|_| !bleed);
-
-        div()
-            .id(self.id)
-            .relative()
-            .when(bleed, |hero| hero.min_h(tall))
-            .children(backdrop)
-            .when_some(wash, |hero, wash| {
-                hero.child(
-                    ui::liquid_wash(wash.opacity(HERO_WASH), HERO_WASH_HOLD, Axis::Vertical, cx)
-                        .absolute()
-                        .top(-HERO_BLEED)
-                        .left(-HERO_BLEED)
-                        .right(-HERO_BLEED)
-                        .bottom(-HERO_FADE),
-                )
+        let cover_click: Option<Rc<CoverHandler>> = self.cover_click.map(Rc::from);
+        let shadow = (self.shadowed && ui::effects()).then(|| {
+            TEXT_SHADOW.map(|blur| {
+                TextShadow::new(theme.background.opacity(TEXT_SHADOW_STRENGTH)).blur(px(blur))
             })
-            .when_some(self.pin, |hero, pin| hero.pin(pin))
+        });
+
+        let row = div()
+            .id(self.id.clone())
             .flex()
             .flex_none()
             .items_end()
-            .gap_5()
-            .pb_6()
-            .when(!bleed, |hero| {
-                hero.child(
+            .gap(COVER_GAP)
+            .pb_6();
+        let column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h(art)
+            .justify_end()
+            .gap_2()
+            .line_height(relative(LEADING))
+            .children(self.eyebrow.map(|eyebrow| {
+                div()
+                    .when_some(shadow, |this, shadow| this.text_shadow(shadow))
+                    .child(Label::new(eyebrow).eyebrow().spoken("hero-eyebrow"))
+            }));
+
+        if self.pending {
+            return row
+                .child(
+                    Skeleton::new()
+                        .flex_none()
+                        .size(art)
+                        .rounded(theme.radius * 1.5)
+                        .when(self.circle, |skeleton| skeleton.rounded_full()),
+                )
+                .child(
+                    column
+                        .child(
+                            skeleton_line(theme.text(Text::Display)).child(
+                                Skeleton::new()
+                                    .w(TITLE_SKELETON)
+                                    .h(theme.text(Text::Display)),
+                            ),
+                        )
+                        .child(
+                            skeleton_line(theme.text(Text::Small))
+                                .child(Skeleton::new().w(META_SKELETON).h(theme.metrics.pad)),
+                        )
+                        .child(
+                            div()
+                                .pt_1()
+                                .child(Skeleton::new().w(ACTION_SKELETON).h(theme.metrics.control)),
+                        ),
+                );
+        }
+
+        row.when_some(self.pin, |hero, pin| hero.pin(pin))
+            .child({
+                let preview = self.cover_preview;
+                let artwork = |url| {
+                    Artwork::new(url)
+                        .size(art)
+                        .corner_radius(Self::cover_radius(&theme))
+                        .when(self.circle, Artwork::circle)
+                        .when_some(self.fallback.clone(), Artwork::fallback)
+                        .when(self.accent, Artwork::accent)
+                };
+                let artwork = match preview {
+                    Some(preview) => div()
+                        .relative()
+                        .child(artwork(Some(preview)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .child(artwork(self.cover).overlay()),
+                        )
+                        .into_any_element(),
+                    None => match (self.glyph, self.cover.is_some()) {
+                        (Some(glyph), true) => ui::marked(
+                            artwork(self.cover),
+                            art,
+                            Self::cover_radius(&theme),
+                            glyph,
+                            cx,
+                        ),
+                        _ => artwork(self.cover).into_any_element(),
+                    },
+                };
+                // A placeholder tile is see-through, so over a banner the page colour under it
+                // keeps the banner from showing through.
+                let artwork = div()
+                    .map(|this| match self.circle {
+                        true => this.rounded_full(),
+                        false => this.rounded(Self::cover_radius(&theme)),
+                    })
+                    .when(self.shadowed, |this| this.bg(theme.background))
+                    .child(artwork);
+                let cover =
                     div()
                         .flex_none()
                         .when_some(starter, |this, drag_start: Rc<DragStart>| {
                             this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                                 drag_start(event, window, cx)
                             })
-                        })
+                        });
+                match cover_click {
+                    // The cover viewer flies its copy out of this one and back into it.
+                    Some(on_cover) => cover
+                        .id((self.id.clone(), "cover"))
+                        .role(Role::Button)
+                        .aria_label(t!("cover-view"))
+                        .tip_label(t!("cover-view"), Perch::Above)
+                        .cursor_pointer()
+                        .on_click(move |event, window, cx| on_cover(event, window, cx))
                         .child(
-                            Artwork::new(self.cover)
-                                .size(art)
-                                .corner_radius(theme.radius * 1.5)
-                                .when(self.circle, Artwork::circle)
-                                .when_some(self.fallback, Artwork::fallback)
-                                .when(self.accent, Artwork::accent),
-                        ),
-                )
+                            Flight::new(
+                                (self.id.clone(), "cover-flight"),
+                                div()
+                                    .when(self.cover_away, |this| this.invisible())
+                                    .child(artwork),
+                            )
+                            .follows(false)
+                            .seen_as(COVER_FLIGHT),
+                        )
+                        .into_any_element(),
+                    None => cover.child(artwork).into_any_element(),
+                }
             })
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    // At least the artwork's height, and taller when a large font needs it,
-                    // so the eyebrow never rises out of the hero.
-                    .when(!bleed, |this| this.min_h(art))
-                    .justify_end()
-                    .gap_2()
-                    .line_height(relative(LEADING))
-                    .children(
-                        self.eyebrow
-                            .filter(|_| !bleed)
-                            .map(|eyebrow| eyebrow_label(eyebrow, cx)),
-                    )
+                column
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
                             .min_w_0()
-                            .map(|this| match bleed {
-                                true => this
-                                    .text_size(theme.text(Text::Display) * ARTIST_NAME)
-                                    .font_weight(FontWeight::EXTRA_BOLD),
-                                false => this
-                                    .text_size(theme.text(Text::Display))
-                                    .font_weight(FontWeight::BOLD)
-                                    .typeset(Type::DisplaySmall, cx),
-                            })
+                            .text_size(theme.text(Text::Display))
+                            .font_weight(FontWeight::BOLD)
                             .child(
                                 div()
+                                    .id((self.id.clone(), "title"))
+                                    .role(Role::Heading)
+                                    .aria_level(1)
+                                    .aria_label(self.title.clone())
                                     .min_w_0()
-                                    .overflow_hidden()
+                                    .truncate()
+                                    .tails()
+                                    .when_some(shadow, |this, shadow| {
+                                        // The title clips its line, so it takes room for the
+                                        // shadow inside the clip and hands it back as margin.
+                                        this.text_shadow(shadow)
+                                            .pt(SHADOW_ROOM)
+                                            .mt(-SHADOW_ROOM)
+                                            .px(SHADOW_ROOM)
+                                            .mx(-SHADOW_ROOM)
+                                    })
                                     .when_some(drag_start, |this, drag_start: Rc<DragStart>| {
                                         this.on_mouse_down(
                                             MouseButton::Right,
                                             move |event, window, cx| drag_start(event, window, cx),
                                         )
                                     })
-                                    .child(ui::fade_line(self.title)),
+                                    .child(ui::ClippedText::new("text", self.title)),
                             )
                             .when(self.explicit, |this| {
-                                this.child(div().flex_none().child(ExplicitBadge::new()))
+                                this.child(
+                                    div()
+                                        .id((self.id.clone(), "explicit"))
+                                        .role(Role::Image)
+                                        .aria_label(t!("song-explicit"))
+                                        .flex_none()
+                                        .child(Badge::explicit()),
+                                )
                             }),
                     )
-                    .children(self.meta)
+                    .children(self.meta.map(|meta| {
+                        div()
+                            .when_some(shadow, |this, shadow| this.text_shadow(shadow))
+                            .child(meta)
+                    }))
                     .children(self.actions.map(|actions| div().pt_1().child(actions))),
             )
     }
 }
 
-/// How far above an artist hero its picture starts: up past the page's top padding and the
-/// strip the title bar stands in, to the top edge of the content sheet.
-fn artist_rise(window: &Window, cx: &App) -> Pixels {
-    crate::chrome::Chrome::under_bar(window, cx) + cx.theme().metrics.inset
-}
-
-/// The full-bleed artist picture behind a Liquid Glass artist hero `tall` high, reaching `rise`
-/// above it to the top of the sheet. The picture is laid like a cover over the sheet's width,
-/// cropped top and bottom with the cut weighted below the subject, and stays sharp down most
-/// of its box before fading out over the last part. Under it lies a frosted copy that runs on
-/// below the picture in the picture's own colours, its bottom strip stretched down and blurred,
-/// and fades into the page, so the picture ends in a soft wash of itself rather than a band.
-fn artist_backdrop(
-    cover: Option<String>,
-    tall: Pixels,
-    rise: Pixels,
-    window: &Window,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let hero = rise + tall;
-    let width = crate::chrome::Chrome::content(window, cx);
-    // The picture's box keeps a wide shape so a wide picture shows most of its width, but
-    // reaches far enough down the hero that the name sits over picture rather than wash.
-    let frame = ui::snapped(
-        (width / ARTIST_ASPECT).clamp(hero * ARTIST_LEAST, hero),
-        window,
-    );
-    let height = frame + ARTIST_EXTEND;
-    let picture = || {
-        Banner::new(cover.clone(), width, frame)
-            .focus(ARTIST_FOCUS)
-            .sheet()
-    };
-    // Both copies are centred across the backdrop, so the picture lines up with the sheet.
-    let centred = |child: AnyElement| {
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(child)
-    };
-
-    // Lay the extension behind the picture and crossfade over their shared strip. Starting
-    // it at the picture's bottom would jump back to the strip's first row and leave a seam.
-    let extension = div()
-        .absolute()
-        .top(frame - ARTIST_STRIP)
-        .left_0()
-        .right_0()
-        .child(centred(
-            picture()
-                .smear(ARTIST_STRIP, ARTIST_EXTEND + ARTIST_STRIP)
-                .soft()
-                .into_any_element(),
-        ));
-    let softened = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(frame)
-        .fade_edges(Pixels::ZERO, ARTIST_STRIP)
-        .child(centred(picture().soft().into_any_element()));
-    let frost = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(height)
-        .fade_edges(Pixels::ZERO, ARTIST_EXTEND)
-        .child(extension)
-        .child(softened);
-    let sharp = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(frame)
-        .fade_edges(Pixels::ZERO, ui::snapped(frame * ARTIST_SOFTEN, window))
-        .child(centred(picture().into_any_element()));
-    // A soft shade behind the name and buttons only, darkest at the bottom left and gone by
-    // its top and right, so the picture stays clear everywhere else.
-    let scrim_high = tall * ARTIST_SCRIM_HIGH;
-    let scrim = ui::liquid_wash(
-        theme.background.opacity(ARTIST_SCRIM),
-        0.3,
-        Axis::Horizontal,
-        cx,
-    )
-    .absolute()
-    .left_0()
-    .top(hero - scrim_high)
-    .w(ARTIST_BLEED + width * ARTIST_SCRIM_WIDE)
-    .h(scrim_high + ARTIST_EXTEND / 2.)
-    .fade_edges(scrim_high * 0.6, ARTIST_EXTEND / 2.);
-
-    div()
-        .absolute()
-        .top(-rise)
-        .left(-ARTIST_BLEED)
-        .right(-ARTIST_BLEED)
-        .h(height)
-        .child(frost)
-        .child(sharp)
-        .child(scrim)
-        .into_any_element()
-}
-
-fn eyebrow_label(label: SharedString, cx: &App) -> Div {
-    let theme = cx.theme();
-
-    div()
-        .text_size(theme.text(Text::Small))
-        .text_color(theme.muted_foreground)
-        .typeset_inline(Type::LabelSmall, cx)
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(upper(label))
+/// A row as tall as one line of text at `size`, so the skeleton bar inside it takes the room of
+/// the text it stands in for and the hero keeps its layout once the page loads.
+fn skeleton_line(size: Pixels) -> Div {
+    div().flex().items_center().h(size * LEADING)
 }

@@ -4,6 +4,22 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the Windows executables with the SignPath test certificate
+        type: boolean
+        default: false
+  # nightly.yml builds main through here. The input is the nightly's version number, and its
+  # presence publishes the build as the nightly prerelease instead of a tagged release.
+  workflow_call:
+    inputs:
+      nightly:
+        type: string
+        required: true
+      reuse:
+        description: Stable tag supplying the executables for a nightly refresh
+        type: string
+        default: ""
 
 concurrency:
   group: release-${{ github.ref }}
@@ -13,8 +29,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_STRIP: symbols
   RUST_BACKTRACE: 1
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build:
@@ -30,57 +44,96 @@ jobs:
             os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             os: macos-15
+          # Apple silicon cross-compiles for Intel faster than GitHub's Intel runners build natively.
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            arch: x64compatible
-            setup: Sonora-Setup
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
-            arch: arm64
-            setup: Sonora-Setup-arm64
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: name the artifact
         id: meta
         shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
         run: |
           case "$GITHUB_REF" in
             refs/tags/*) version="$GITHUB_REF_NAME" ;;
             *) version="${GITHUB_SHA:0:7}" ;;
           esac
+          if [ -n "$NIGHTLY" ]; then version=nightly; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Cargo on the runner's NTFS drive spends much of its time in the filesystem and Defender.
+      # A ReFS Dev Drive takes the target directory instead, through a junction, so every path
+      # below stays the same.
+      - uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        if: runner.os == 'Windows' && !inputs.reuse
+        with:
+          drive-size: 40GB
+      - name: put the target directory on the Dev Drive
+        if: runner.os == 'Windows' && !inputs.reuse
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:DEV_DRIVE/target" | Out-Null
+          New-Item -ItemType Junction -Path target -Target "$env:DEV_DRIVE/target" | Out-Null
+
       - name: system dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !inputs.reuse
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake mold \
-            libasound2-dev libfontconfig1-dev libfreetype-dev libsqlite3-dev \
+            build-essential pkg-config cmake \
+            libasound2-dev libfontconfig1-dev libfreetype-dev \
             libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libdbus-1-dev
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # rust-toolchain.toml pins the toolchain cargo runs, and it only comes with the host's
+      # standard library, so a cross-compiled target has to be added to it.
+      - name: rust toolchain
+        if: ${{ !inputs.reuse }}
+        shell: bash
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-          cache-targets: false
-          cache-on-failure: true
+      # Nightlies and releases reach users, so they compile from source and restore nothing from
+      # the Actions cache: anything that runs code in a job on main can write that cache, and a
+      # poisoned entry would end up in a signed binary.
+      #
+      # A nightly compiles its label and commit in as the version the app shows. Other builds leave
+      # the variables unset, since an empty one would still count as set.
       - name: build
-        run: cargo build --release --locked --package sonora --target ${{ matrix.target }}
+        if: ${{ !inputs.reuse }}
+        shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ -n "$NIGHTLY" ]; then
+            export SONORA_VERSION="$NIGHTLY" SONORA_CHANNEL=nightly SONORA_COMMIT="$GITHUB_SHA"
+          fi
+          cargo build --release --locked --package sonora --target "$TARGET"
 
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
+      - name: reuse the released executable
+        if: inputs.reuse && runner.os != 'macOS'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.reuse }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          bash scripts/download-release-asset.sh "$TAG" "sonora-$TAG-$TARGET$suffix" \
+            "target/$TARGET/release/sonora$suffix"
+
       - name: stage the executable
+        if: ${{ !inputs.reuse || runner.os != 'macOS' }}
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -108,32 +161,123 @@ jobs:
               ;;
           esac
 
+      - uses: actions/upload-artifact@v7
+        if: ${{ !inputs.reuse || runner.os != 'macOS' }}
+        with:
+          name: "${{ runner.os == 'macOS' && format('darwin-{0}', matrix.target) || runner.os == 'Windows' && format('windows-{0}', matrix.target) || format('release-{0}', matrix.target) }}"
+          path: dist/*
+          if-no-files-found: error
+
+  # The executable is signed before the installer that wraps it is built, and the installer is
+  # signed after. This runs apart from the build because every request under the SignPath
+  # Foundation certificate waits for a manual approval.
+  windows:
+    name: "windows installer (${{ matrix.target }})"
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            arch: x64compatible
+            setup: Sonora-Setup
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            arch: arm64
+            setup: Sonora-Setup-arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: name the artifact
+        id: meta
+        shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) version="$GITHUB_REF_NAME" ;;
+            *) version="${GITHUB_SHA:0:7}" ;;
+          esac
+          if [ -n "$NIGHTLY" ]; then version=nightly; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # A tag signs with the policy named by the SIGNPATH_RELEASE_POLICY variable, which stays unset
+      # until SignPath imports the production certificate. A manual run signs with the test
+      # certificate only when its sign input is ticked, since SignPath mails every request.
+      # Nightlies stay unsigned, since each signature would need an approval every night.
+      - name: pick the signing policy
+        id: signing
+        shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+          EVENT: ${{ github.event_name }}
+          SIGN: ${{ inputs.sign }}
+          RELEASE_POLICY: ${{ vars.SIGNPATH_RELEASE_POLICY }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        run: |
+          policy=""
+          if [ -z "$NIGHTLY" ] && [ "$HAS_TOKEN" = true ]; then
+            case "$GITHUB_REF" in
+              refs/tags/*) policy="$RELEASE_POLICY" ;;
+              *) if [ "$EVENT" = workflow_dispatch ] && [ "$SIGN" = true ]; then policy=test-signing; fi ;;
+            esac
+          fi
+          echo "policy=$policy" >> "$GITHUB_OUTPUT"
+          echo "signing policy: ${policy:-none}"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-${{ matrix.target }}
+          path: dist
+
+      - name: sign the executable
+        if: steps.signing.outputs.policy != ''
+        uses: ./.github/actions/sign
+        with:
+          file: dist/sonora-${{ steps.meta.outputs.version }}-${{ matrix.target }}.exe
+          artifact: unsigned-exe-${{ matrix.target }}
+          policy: ${{ steps.signing.outputs.policy }}
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+
       - name: install Inno Setup
-        if: runner.os == 'Windows'
         shell: pwsh
         run: choco install innosetup --yes --no-progress
 
       - name: build the Windows installer
-        if: runner.os == 'Windows'
         shell: pwsh
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          NIGHTLY: ${{ inputs.nightly }}
           TARGET: ${{ matrix.target }}
           SONORA_ARCH: ${{ matrix.arch }}
           SONORA_SETUP: ${{ matrix.setup }}
         run: |
-          $number = $env:VERSION.TrimStart("v")
+          $number = if ($env:NIGHTLY) { $env:NIGHTLY } else { $env:VERSION.TrimStart("v") }
           if ($number -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
             $number = "0.0.0"
           }
           $env:SONORA_VERSION = $number
-          $env:SONORA_EXE = (Resolve-Path "target/$env:TARGET/release/sonora.exe").Path
+          $channel = if ($env:NIGHTLY) { "nightly" } else { "stable" }
+          @{ version = $number; channel = $channel; commit = $env:GITHUB_SHA } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build.json
+          $env:SONORA_BUILD_METADATA = (Resolve-Path build.json).Path
+          $env:SONORA_EXE = (Resolve-Path "dist/sonora-$env:VERSION-$env:TARGET.exe").Path
           $env:SONORA_DIST = (Resolve-Path "dist").Path
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "scripts/windows/sonora.iss"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/sonora.iss"
 
-      - uses: actions/upload-artifact@v4
+      - name: sign the installer
+        if: steps.signing.outputs.policy != ''
+        uses: ./.github/actions/sign
         with:
-          name: "${{ runner.os == 'macOS' && format('darwin-{0}', matrix.target) || format('release-{0}', matrix.target) }}"
+          file: dist/${{ matrix.setup }}.exe
+          artifact: unsigned-setup-${{ matrix.target }}
+          policy: ${{ steps.signing.outputs.policy }}
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -142,11 +286,13 @@ jobs:
     needs: build
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: name the artifact
         id: meta
         shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
         run: |
           case "$GITHUB_REF" in
             refs/tags/*)
@@ -159,16 +305,23 @@ jobs:
               number="0.0.0"
               ;;
           esac
+          # The bundle version has to stay numeric, so a nightly carries the release it follows.
+          if [ -n "$NIGHTLY" ]; then
+            version=nightly
+            number="${NIGHTLY%%-*}"
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "number=$number" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
+        if: ${{ !inputs.reuse }}
         with:
           pattern: darwin-*
           path: darwin
           merge-multiple: true
 
       - name: assemble the bundle
+        if: ${{ !inputs.reuse }}
         shell: bash
         env:
           NUMBER: ${{ steps.meta.outputs.number }}
@@ -186,8 +339,19 @@ jobs:
           chmod +x Sonora.app/Contents/MacOS/sonora
           lipo -info Sonora.app/Contents/MacOS/sonora
 
+          # The Homebrew casks link these into the shell completion folders.
+          completions=Sonora.app/Contents/Resources/completions
+          mkdir -p "$completions"
+          Sonora.app/Contents/MacOS/sonora completions bash > "$completions/sonora.bash"
+          Sonora.app/Contents/MacOS/sonora completions zsh > "$completions/_sonora"
+          Sonora.app/Contents/MacOS/sonora completions fish > "$completions/sonora.fish"
+          test -s "$completions/sonora.bash"
+          test -s "$completions/_sonora"
+          test -s "$completions/sonora.fish"
+
           cp \
             assets/macos/sonora.icns \
+            assets/macos/Assets.car \
             Sonora.app/Contents/Resources/
 
           cp \
@@ -195,7 +359,7 @@ jobs:
             Sonora.app/Contents/Resources/LICENSE
 
           cp \
-            THIRD-PARTY.md \
+            docs/THIRD-PARTY.md \
             Sonora.app/Contents/Resources/
 
           cp \
@@ -216,41 +380,174 @@ jobs:
 
           plutil -lint Sonora.app/Contents/Info.plist
 
-      - name: sign the bundle
+      - name: reuse the released bundle
+        if: inputs.reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.reuse }}
+        run: |
+          set -euo pipefail
+          bash scripts/download-release-asset.sh "$TAG" "sonora-$TAG-macos.dmg" release.dmg
+          mkdir mounted
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" release.dmg
+          cp -R mounted/Sonora.app .
+          hdiutil detach "$PWD/mounted"
+
+      - name: record the bundle's channel
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+          NUMBER: ${{ steps.meta.outputs.number }}
+        run: |
+          version="${NIGHTLY:-$NUMBER}"
+          channel=stable
+          if [ -n "$NIGHTLY" ]; then channel=nightly; fi
+          jq -n --arg version "$version" --arg channel "$channel" --arg commit "$GITHUB_SHA" \
+            '{version: $version, channel: $channel, commit: $commit}' > Sonora.app/Contents/Resources/sonora-build.json
+
+      # MACOS_CERTIFICATE is the base64 of a .p12 holding the Developer ID Application certificate
+      # and its key, and APPLE_API_KEY the .p8 of an App Store Connect API key with the Developer
+      # role. A fork without them gets an ad hoc signature and no notarization.
+      - name: import the signing certificate
+        id: identity
         shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
         run: |
           set -euo pipefail
 
-          codesign \
-            --force \
-            --sign - \
-            Sonora.app
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::warning::MACOS_CERTIFICATE is not set, so the bundle is signed ad hoc"
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          secret="$(openssl rand -hex 24)"
+          base64 --decode <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$secret" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$secret" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" \
+            -k "$keychain" \
+            -P "$PASSWORD" \
+            -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$secret" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain
+
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | awk '/"Developer ID Application: / { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE holds no Developer ID Application identity"
+            exit 1
+          fi
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$API_KEY" ]; then
+            printf '%s\n' "$API_KEY" > "$RUNNER_TEMP/notary.p8"
+            echo "notarize=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::APPLE_API_KEY is not set, so the bundle is not notarized"
+          fi
+
+      - name: sign the bundle
+        shell: bash
+        env:
+          IDENTITY: ${{ steps.identity.outputs.identity }}
+        run: |
+          set -euo pipefail
+
+          # A bundle reused from a release still carries that release's stapled ticket.
+          rm -f Sonora.app/Contents/CodeResources
+
+          if [ "$IDENTITY" = - ]; then
+            codesign --force --sign - Sonora.app
+          else
+            codesign \
+              --force \
+              --options runtime \
+              --timestamp \
+              --entitlements assets/macos/sonora.entitlements \
+              --sign "$IDENTITY" \
+              Sonora.app
+          fi
 
           codesign \
             --verify \
             --strict \
             --verbose=2 \
             Sonora.app
+          codesign --display --entitlements - --verbose=2 Sonora.app
+
+      # The app gets its own ticket stapled before it goes on the disk image, so a copy Homebrew or
+      # the updater takes off the image opens offline too.
+      - name: notarize the bundle
+        if: steps.identity.outputs.notarize
+        shell: bash
+        env:
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/notary.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent Sonora.app "$RUNNER_TEMP/Sonora.zip"
+          bash scripts/notarize-macos.sh "$RUNNER_TEMP/Sonora.zip"
+          rm "$RUNNER_TEMP/Sonora.zip"
+          xcrun stapler staple Sonora.app
+          spctl --assess --type execute --verbose=2 Sonora.app
 
       - name: create the disk image
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          IDENTITY: ${{ steps.identity.outputs.identity }}
         run: |
           set -euo pipefail
           mkdir -p dist staging
           cp -R Sonora.app staging/
           ln -s /Applications staging/Applications
           megabytes=$(du -ms staging | cut -f1)
+          image="dist/sonora-$VERSION-macos.dmg"
           hdiutil create \
             -volname Sonora \
             -srcfolder staging \
             -size "$((megabytes + 128))m" \
             -ov \
             -format UDZO \
-            "dist/sonora-$VERSION-macos.dmg"
+            "$image"
 
-      - uses: actions/upload-artifact@v4
+          if [ "$IDENTITY" != - ]; then
+            codesign --timestamp --sign "$IDENTITY" "$image"
+            codesign --verify --verbose=2 "$image"
+          fi
+
+      - name: notarize the disk image
+        if: steps.identity.outputs.notarize
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/notary.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          image="dist/sonora-$VERSION-macos.dmg"
+          bash scripts/notarize-macos.sh "$image"
+          xcrun stapler staple "$image"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
+
+      - name: forget the signing keys
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8"
+          if [ -f "$RUNNER_TEMP/signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/signing.keychain-db"
+          fi
+
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: dist/*
@@ -278,11 +575,13 @@ jobs:
       ARCH: ${{ matrix.variant.arch }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: name the artifact
         id: meta
         shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
         run: |
           case "$GITHUB_REF" in
             refs/tags/*)
@@ -296,14 +595,21 @@ jobs:
               ;;
           esac
 
-          # Only a stable tag embeds where to update from. GitHub's latest release never points
-          # at a prerelease, so a beta would be offered an older stable build, and an untagged
-          # build would be offered a release it was never cut from.
+          # Only a stable tag or a nightly embeds where to update from. GitHub's latest release
+          # never points at a prerelease, so a beta would be offered an older stable build, and
+          # an untagged build would be offered a release it was never cut from. A nightly follows
+          # the nightly prerelease through its tag instead.
+          zsync="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}"
           update=""
           case "$number" in
             "" | *-*) ;;
-            *) update="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|sonora-*-$ARCH.AppImage.zsync" ;;
+            *) update="$zsync|latest|sonora-*-$ARCH.AppImage.zsync" ;;
           esac
+          if [ -n "$NIGHTLY" ]; then
+            version=nightly
+            number="$NIGHTLY"
+            update="$zsync|nightly|sonora-*-$ARCH.AppImage.zsync"
+          fi
 
           {
             echo "version=$version"
@@ -311,13 +617,14 @@ jobs:
             echo "update=$update"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-${{ matrix.variant.target }}
           path: staged
 
       # The libraries the executable links, so linuxdeploy can resolve and copy them. Its own
       # excludelist decides which of them stay behind and come from the host instead.
+      # libsqlite3-0 is only for an executable reused from a release that predates bundled SQLite.
       - name: system dependencies
         run: |
           sudo apt-get update
@@ -342,6 +649,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           NUMBER: ${{ steps.meta.outputs.number }}
           UPDATE: ${{ steps.meta.outputs.update }}
+          NIGHTLY: ${{ inputs.nightly }}
           TARGET: ${{ matrix.variant.target }}
         run: |
           set -euo pipefail
@@ -349,9 +657,12 @@ jobs:
           mkdir -p AppDir/usr/bin
           cp "staged/sonora-$VERSION-$TARGET" AppDir/usr/bin/sonora
           chmod +x AppDir/usr/bin/sonora
+          channel=stable
+          if [ -n "$NIGHTLY" ]; then channel=nightly; fi
+          jq -n --arg version "$NUMBER" --arg channel "$channel" --arg commit "$GITHUB_SHA" \
+            '{version: $version, channel: $channel, commit: $commit}' > AppDir/usr/bin/sonora-build.json
 
-          # Every asset is compiled into the executable, so the AppDir carries the desktop entry
-          # and the icons for the host's launcher and nothing else.
+          # Artwork is compiled into the executable. The AppDir supplies launcher integration.
           mkdir -p AppDir/usr/share/icons
           cp -R assets/linux/icons/hicolor AppDir/usr/share/icons/
 
@@ -375,13 +686,17 @@ jobs:
             --desktop-file desktop/sonora.desktop \
             --icon-file assets/linux/sonora.svg
 
+          # appimagetool makes the image's own icon only from a PNG or XPM in the top level of the
+          # AppDir, and linuxdeploy puts the SVG there.
+          cp assets/linux/icons/hicolor/256x256/apps/sonora.png AppDir/sonora.png
+
           # The Vulkan loader has to be the host's: it is what finds the host's ICD, and a loader
           # this old paired with a current driver is how an AppImage stops starting.
           rm -f AppDir/usr/lib/libvulkan.so.1*
 
           mkdir -p AppDir/usr/share/doc/sonora/icons
           cp COPYING AppDir/usr/share/doc/sonora/LICENSE
-          cp THIRD-PARTY.md AppDir/usr/share/doc/sonora/
+          cp docs/THIRD-PARTY.md AppDir/usr/share/doc/sonora/
           cp assets/fonts/LICENSE.txt AppDir/usr/share/doc/sonora/LICENSE.Inter
           cp assets/icons/LICENSE AppDir/usr/share/doc/sonora/icons/LICENSE
           for licence in assets/icons/*/LICENSE; do
@@ -435,15 +750,17 @@ jobs:
           ldd squashfs-root/usr/bin/sonora
           rm -rf squashfs-root
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-appimage-${{ matrix.variant.arch }}
           path: dist/*
           if-no-files-found: error
 
   # Build flatpak, see: https://github.com/flatpak/flatpak-github-actions
+  # A nightly skips the Flatpak, since the one repository it publishes to is the stable channel.
   flatpak:
     name: "Flatpak (${{ matrix.variant.arch }})"
+    if: ${{ !inputs.nightly }}
     strategy:
       fail-fast: false
       matrix:
@@ -463,7 +780,7 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: name the artifact
         id: meta
@@ -481,17 +798,20 @@ jobs:
 
       - name: Generate Cargo Sources
         run: |
-          chmod +x ./flatpak/generate-sources.sh
-          ./flatpak/generate-sources.sh
+          chmod +x ./packaging/flatpak/generate-sources.sh
+          ./packaging/flatpak/generate-sources.sh
 
       - name: Build Flatpak Bundle
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
         with:
-          manifest-path: flatpak/flatpak-builder.yaml
+          manifest-path: packaging/flatpak/flatpak-builder.yaml
           bundle: sonora-${{ steps.meta.outputs.version }}-${{ matrix.variant.arch }}.flatpak
           arch: ${{ matrix.variant.arch }}
           upload-artifact: true
           artifact-name: flatpak-${{ matrix.variant.arch }}
+          # Like the executables, the bundle builds from source and restores nothing from the
+          # Actions cache.
+          cache: false
 
   flatpak-repo:
     needs: flatpak
@@ -500,9 +820,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: flatpak-*
           path: bundles
@@ -557,14 +877,14 @@ jobs:
             --gpg-homedir="$GNUPGHOME" \
             site/repo
           rm -rf site/repo/tmp
-          cp -R flatpak/pages/. site/
+          cp -R packaging/flatpak/pages/. site/
 
       - name: export the bundles
         env:
           VERSION: ${{ github.ref_name }}
-        run: ./flatpak/export-bundles.sh site/repo "$VERSION" dist
+        run: ./packaging/flatpak/export-bundles.sh site/repo "$VERSION" dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-flatpak
           path: dist/*
@@ -586,15 +906,15 @@ jobs:
           git push --force "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" flatpak-repo
 
   release:
-    needs: [build, bundle, appimage, flatpak, flatpak-repo]
+    needs: [build, windows, bundle, appimage, flatpak, flatpak-repo]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: dist
@@ -603,19 +923,7 @@ jobs:
       - name: stage the licenses
         env:
           VERSION: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p licenses
-          cp COPYING licenses/LICENSE
-          cp THIRD-PARTY.md licenses/THIRD-PARTY.md
-          cp assets/fonts/LICENSE.txt licenses/LICENSE.Inter
-          mkdir -p licenses/icons
-          cp assets/icons/LICENSE licenses/icons/LICENSE
-          for licence in assets/icons/*/LICENSE; do
-            pack="$(basename "$(dirname "$licence")")"
-            cp "$licence" "licenses/icons/LICENSE.$pack"
-          done
-          tar -czf "dist/sonora-$VERSION-licenses.tar.gz" -C licenses .
+        run: ./scripts/licenses-tarball.sh "dist/sonora-$VERSION-licenses.tar.gz"
 
       - name: checksums
         run: cd dist && shasum -a 256 * > SHA256SUMS
@@ -630,12 +938,127 @@ jobs:
             -f tag_name="$TAG" --jq .body > notes.md
           printf '\n[Code signing policy](https://github.com/%s#code-signing-policy)\n' "$GITHUB_REPOSITORY" >> notes.md
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*
           body_path: notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
+
+  # The nightly prerelease is one release, tagged `nightly-build`, whose assets every nightly
+  # replaces. The tag and the `nightly` branch, the flake ref of the nightly channel, move to a
+  # commit on top of the main it built, which adds packaging/nix/nightly.json so the flake there builds the
+  # nightly version. Immutable releases must stay off for the repository, since an immutable
+  # release freezes its tag and assets and retires the tag name for good, as it did to `nightly`.
+  nightly:
+    needs: [build, windows, bundle, appimage]
+    if: ${{ inputs.nightly }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: stage the licenses
+        run: ./scripts/licenses-tarball.sh dist/sonora-nightly-licenses.tar.gz
+
+      - name: record portable build metadata
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          jq -n --arg version "$NIGHTLY" --arg commit "$GITHUB_SHA" \
+            '{version: $version, channel: "nightly", commit: $commit}' > dist/sonora-build.json
+
+      - name: checksums
+        run: cd dist && shasum -a 256 * > SHA256SUMS
+
+      - name: record the version for the flake
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          jq -n --arg version "$NIGHTLY" --arg commit "$GITHUB_SHA" \
+            '{version: $version, commit: $commit}' > packaging/nix/nightly.json
+
+      - name: move the nightly branch and tag
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+        run: |
+          set -euo pipefail
+          git add packaging/nix/nightly.json
+          git \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "chore(nix): point the flake at nightly $NIGHTLY"
+          git push --atomic --force origin HEAD:refs/heads/nightly HEAD:refs/tags/nightly-build
+
+      # Replacing the assets in place rather than recreating the release keeps watchers from
+      # being notified of a new release every night.
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NIGHTLY: ${{ inputs.nightly }}
+          REUSED: ${{ inputs.reuse }}
+        run: |
+          set -euo pipefail
+          commit="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          {
+            printf 'Sonora %s, built from [`%s`](%s) on `main`.\n\n' "$NIGHTLY" "${GITHUB_SHA:0:7}" "$commit"
+            if [ -n "$REUSED" ]; then
+              printf 'This nightly uses the executables from stable release %s.\n' "$REUSED"
+            else
+              printf 'A nightly build has not been through the testing a release gets. '
+              printf 'Report what breaks in the issues and mention that it is the nightly.\n'
+            fi
+            printf '\nFor a portable executable, keep sonora-build.json beside it to preserve its nightly version and update channel.\n'
+          } > notes.md
+          if gh release view nightly-build > /dev/null 2>&1; then
+            gh release upload nightly-build dist/* --clobber
+            gh release edit nightly-build --prerelease --title "Nightly $NIGHTLY" --notes-file notes.md
+          else
+            gh release create nightly-build dist/* \
+              --verify-tag \
+              --prerelease \
+              --latest=false \
+              --title "Nightly $NIGHTLY" \
+              --notes-file notes.md
+          fi
+
+  # Caches the tag's Nix build and only then moves the `stable` branch, the flake ref of the
+  # stable channel, to it.
+  nix-stable:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/nix.yml
+    with:
+      ref: ${{ github.ref_name }}
+      branch: stable
+      pin: stable
+      keep: 2
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  # Caches the Nix build of the nightly tag, the flake ref of the nightly channel. It grants what
+  # nix.yml's promote job asks for, since GitHub refuses to start a reusable workflow that asks for
+  # more than its caller grants, even for a job that never runs.
+  nix-nightly:
+    needs: nightly
+    if: ${{ inputs.nightly }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/nix.yml
+    with:
+      ref: nightly
+      pin: nightly
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   announce:
     needs: release
@@ -644,3 +1067,96 @@ jobs:
     secrets: inherit
     with:
       tag: ${{ github.ref_name }}
+
+  # Refreshes nightly from the published executables when main still matches the release.
+  refresh-nightly:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: dispatch the nightly
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh workflow run nightly.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$RELEASE_TAG"
+
+  # sonora-bin is rendered from packaging/aur/sonora-bin/PKGBUILD on every stable release, so the AUR
+  # repository only ever holds what this job pushed. It needs AUR_SSH_KEY, the key nightly.yml
+  # pushes sonora-nightly-bin with, since one AUR account maintains both.
+  aur:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: system dependencies
+        run: pacman -Syu --noconfirm --needed git openssh
+
+      - uses: actions/checkout@v7
+
+      - name: render and build the PKGBUILD
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          curl -fsSL "$base/releases/download/$TAG/SHA256SUMS" > sums
+          sum() { awk -v file="$1" '$2 == file { print $1 }' sums; }
+          source="$(curl -fsSL "$base/archive/refs/tags/$TAG.tar.gz" | sha256sum | cut -d ' ' -f 1)"
+          x86_64="$(sum "sonora-$TAG-x86_64-unknown-linux-gnu")"
+          aarch64="$(sum "sonora-$TAG-aarch64-unknown-linux-gnu")"
+          test -n "$x86_64"
+          test -n "$aarch64"
+
+          mkdir package
+          sed \
+            -e "s/@PKGVER@/${TAG#v}/" \
+            -e "s/@SHA256_SOURCE@/$source/" \
+            -e "s/@SHA256_X86_64@/$x86_64/" \
+            -e "s/@SHA256_AARCH64@/$aarch64/" \
+            packaging/aur/sonora-bin/PKGBUILD > package/PKGBUILD
+          if grep -n '@[A-Z0-9_]*@' package/PKGBUILD; then exit 1; fi
+
+          # A package build downloads every source and checks it against its sum, so a PKGBUILD
+          # that would fail for users never reaches the AUR. The package runs the executable for
+          # its shell completions, so the runtime dependencies come first. makepkg refuses to run
+          # as root, so it neither installs them itself nor builds as root.
+          pacman -S --noconfirm --needed $(source package/PKGBUILD && echo "${depends[@]}")
+          useradd -m builder
+          chown -R builder package
+          su builder -c 'cd package && makepkg -f --noconfirm && makepkg --printsrcinfo > .SRCINFO'
+          cat package/.SRCINFO
+
+      - name: push to the AUR
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          # The AUR's published ed25519 host key. ssh reads its known_hosts from the passwd home,
+          # which in a job container is not $HOME, so the file is named explicitly.
+          echo "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN" \
+            > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+
+          git clone -q ssh://aur@aur.archlinux.org/sonora-bin.git aur-repo
+          cp package/PKGBUILD package/.SRCINFO aur-repo/
+          cd aur-repo
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "::notice::the AUR package is already at ${TAG#v}"
+            exit 0
+          fi
+          git \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "upgpkg: sonora-bin ${TAG#v}-1"
+          git push origin HEAD:master

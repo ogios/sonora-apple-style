@@ -4,9 +4,9 @@
 //! header, the pages and the equalizer all work the places out here from the same numbers.
 
 use gpui::prelude::*;
-use gpui::{App, Div, Entity, Global, Pixels, SharedString, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Global, Pixels, SharedString, Window, div, px};
 use router::{Destination, SettingsPage};
-use ui::{ActiveTheme as _, Button, Room, Scrollbar, Scroller, effects, heading};
+use ui::{ActiveTheme as _, Button, Label, Room, Scrollbar, Scroller, effects};
 
 use crate::chrome::Chrome;
 
@@ -23,6 +23,9 @@ pub(crate) struct Layout {
     pub(crate) margin: Pixels,
     /// How wide the content column is.
     pub(crate) width: Pixels,
+    /// How far right of the area's centre the header and the column stand, so on a wide window
+    /// they line up with a player bar centred on the window rather than on the page.
+    pub(crate) shift: Pixels,
     /// How tall the header measured last, which is where a page's title starts.
     pub(crate) top: Pixels,
     /// Whether the header has measured itself yet. Until it has, `top` is a guess.
@@ -37,24 +40,24 @@ impl Global for HeaderHeight {}
 
 impl Layout {
     /// The places for the content area as the workspace last published it. The column is as
-    /// wide as the area leaves after the margins, up to `COLUMN`.
+    /// wide as the area leaves after the margins, up to `COLUMN`, and shifts as `Chrome::shift`
+    /// moves it within the margins.
     pub(crate) fn of(window: &Window, cx: &App) -> Self {
         let metrics = cx.theme().metrics;
         let margin = match Chrome::room(window, cx) {
             Room::Tight | Room::Snug => metrics.pad * 2.,
-            Room::Roomy | Room::Wide | Room::Vast => metrics.inset,
+            Room::Roomy | Room::Wide | Room::Vast | Room::Grand => metrics.inset,
         };
         let content = Chrome::content(window, cx);
+        let width = (content - margin * 2.).clamp(Pixels::ZERO, COLUMN);
         let header = cx.try_global::<HeaderHeight>().and_then(|height| height.0);
+        let shift = Chrome::shift((content - width) / 2. - margin, window, cx);
 
         Self {
             margin,
-            width: (content - margin * 2.).clamp(Pixels::ZERO, COLUMN),
-            // Until the header has measured itself, the page starts where the header's parts
-            // add up to: its padding, the search field, the gap and the tab bar. That puts the
-            // page on screen from the first frame instead of holding it back for one.
-            top: header
-                .unwrap_or(metrics.inset * 2. + metrics.field + metrics.pad + metrics.control),
+            width,
+            shift,
+            top: header.unwrap_or(Pixels::ZERO),
             measured: header.is_some(),
         }
     }
@@ -92,8 +95,14 @@ impl Layout {
 }
 
 /// The top of a page: the back link to the tab a drill-in opened from, and the title, which is
-/// `named` when given and otherwise the name of the tab's first page or the drill-in's own.
-fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Div {
+/// `named` when given and otherwise the name of the tab's first page or the drill-in's own,
+/// with `trailing` at its end, as the switch that turns the page's feature on.
+fn title(
+    destination: &Destination,
+    named: Option<SharedString>,
+    trailing: Option<AnyElement>,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let (parent, page) = match destination {
         Destination::Equalizer => (Some(SettingsPage::Sound), "settings-equalizer"),
@@ -120,57 +129,120 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
         }))
         .child(headline(
             named.unwrap_or_else(|| i18n::lookup(page, None)),
+            trailing,
             cx,
         ))
 }
 
-/// The title a later page of a tab opens on, as large as the tab's own.
-pub(crate) fn section_title(page: SettingsPage, cx: &App) -> Div {
-    headline(i18n::lookup(page.key(), None), cx)
+/// The title a later page of a tab opens on, as large as the tab's own, with `trailing` at its
+/// end.
+pub(crate) fn section_title(page: SettingsPage, trailing: Option<AnyElement>, cx: &App) -> Div {
+    headline(i18n::lookup(page.key(), None), trailing, cx)
 }
 
-/// A page's large title, standing as tall as a field.
-fn headline(label: SharedString, cx: &App) -> Div {
+/// A page's large title, standing as tall as a field, and the top heading screen readers find on
+/// the page, with `trailing` at the far end of its line.
+fn headline(label: SharedString, trailing: Option<AnyElement>, cx: &App) -> Div {
     div()
+        .w_full()
         .flex()
         .items_center()
+        .justify_between()
+        .gap_4()
         .h(cx.theme().metrics.field)
-        .child(heading(label, cx))
+        .child(
+            Label::new(label.clone())
+                .title()
+                .heading(SharedString::from(format!("settings-title-{label}")), 1),
+        )
+        .children(trailing)
 }
 
-/// Lays a settings page out in its column, centred in the content area: the title, then `body`,
-/// scrolling together from just under the floating header, into which they dissolve.
-/// `destination` names the page for its title unless `named` gives one.
-pub(crate) fn frame(
-    destination: &Destination,
-    named: Option<SharedString>,
+/// A settings page laid out in its column, centred in the content area: the title, then the
+/// children, scrolling together from just under the floating header, into which they dissolve.
+/// The title is the page's own name unless `named` gives another. The page sits out the frames
+/// before the header has measured itself, so it never jumps.
+#[derive(IntoElement)]
+pub(crate) struct SettingsFrame {
     id: &'static str,
-    scrollbar: &Entity<Scrollbar>,
-    body: impl IntoElement,
-    window: &Window,
-    cx: &mut App,
-) -> Div {
-    let layout = Layout::of(window, cx);
-    let theme = *cx.theme();
-    scrollbar.update(cx, |bar, cx| {
-        bar.set_track_top(layout.top, cx);
-    });
-    div().relative().size_full().child(
-        layout
-            .fade(Scroller::new(id, scrollbar).bottom_inset(crate::chrome::Chrome::bottom(cx)))
-            .flex()
-            .flex_col()
-            .items_center()
+    scrollbar: Entity<Scrollbar>,
+    destination: Destination,
+    named: Option<SharedString>,
+    trailing: Option<AnyElement>,
+    children: Vec<AnyElement>,
+}
+
+impl SettingsFrame {
+    pub(crate) fn new(
+        id: &'static str,
+        scrollbar: &Entity<Scrollbar>,
+        destination: Destination,
+    ) -> Self {
+        Self {
+            id,
+            scrollbar: scrollbar.clone(),
+            destination,
+            named: None,
+            trailing: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// Titles the page `named` in place of its own name, as while a search shows its results.
+    pub(crate) fn named(mut self, named: SharedString) -> Self {
+        self.named = Some(named);
+        self
+    }
+
+    /// Stands `trailing` at the title's end, as the switch that turns the page's feature on.
+    pub(crate) fn trailing(mut self, trailing: impl IntoElement) -> Self {
+        self.trailing = Some(trailing.into_any_element());
+        self
+    }
+}
+
+impl ParentElement for SettingsFrame {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for SettingsFrame {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let layout = Layout::of(window, cx);
+        let theme = *cx.theme();
+        self.scrollbar.update(cx, |bar, cx| {
+            bar.set_track_top(layout.top, cx);
+        });
+        div()
+            .relative()
+            .size_full()
+            .when(!layout.measured, |page| page.invisible())
             .child(
-                div()
+                layout
+                    .fade(
+                        Scroller::new(self.id, &self.scrollbar)
+                            .bottom_inset(crate::chrome::Chrome::track_bottom(cx)),
+                    )
                     .flex()
                     .flex_col()
-                    .flex_none()
-                    .w(layout.width)
-                    .pt(layout.top)
-                    .pb(theme.metrics.inset * 2.)
-                    .child(title(destination, named, cx).mb(theme.metrics.inset))
-                    .child(body),
-            ),
-    )
+                    .items_center()
+                    .child(
+                        div()
+                            .relative()
+                            .left(layout.shift)
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(layout.width)
+                            .pt(layout.top)
+                            .pb(theme.metrics.inset * 2.)
+                            .child(
+                                title(&self.destination, self.named, self.trailing, cx)
+                                    .mb(theme.metrics.inset),
+                            )
+                            .children(self.children),
+                    ),
+            )
+    }
 }

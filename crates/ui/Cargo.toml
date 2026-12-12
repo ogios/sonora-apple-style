@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fast_image_resize.workspace = true
 futures.workspace = true
 gpui.workspace = true
 i18n.workspace = true
@@ -13,6 +14,7 @@ image.workspace = true
 log.workspace = true
 qrcodegen.workspace = true
 serde.workspace = true
+unicode-bidi.workspace = true
 unicode-segmentation.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -25,4 +27,8 @@ windows-sys.workspace = true
 ashpd.workspace = true
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
+
+[lints]
+workspace = true

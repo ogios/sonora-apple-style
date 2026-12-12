@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::panic::Location;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -7,7 +8,8 @@ use gpui::{
     LayoutId, Pixels, Style, StyleRefinement, Window, div, point, relative, size,
 };
 
-use crate::artwork::{PREFETCH_REACH, prefetch};
+use crate::artwork::{PREFETCH_REACH, artwork_epoch, prefetch};
+use crate::hold::{Run, mark_run, register_run};
 use crate::table::Viewport;
 
 type Draw = Box<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
@@ -15,7 +17,8 @@ type Measure = Box<dyn Fn(Pixels, &mut Window, &mut App)>;
 
 /// A run of rows of known heights inside a scrolling region, of which only the ones in view are
 /// built. Rows within `PREFETCH_REACH` of the view are laid out unseen as well, one of them per
-/// frame in turn, so their covers are loading before they scroll in. The element takes the extent
+/// frame in turn, so their covers are loading before they scroll in. A row whose covers were all
+/// ready is left out until the view or the cover cache changes. The element takes the extent
 /// of the whole run, so the region scrolls and its scrollbar measures as if every row were there,
 /// and it finds the rows on screen from its own bounds and the region's clip while it is laid
 /// out, so it is never a frame behind the scroll and needs nothing measured by its caller.
@@ -26,6 +29,8 @@ pub struct Deck {
     rows: Vec<Pixels>,
     gap: Pixels,
     across: bool,
+    held: bool,
+    keys: Option<Rc<[usize]>>,
     draw: Option<Draw>,
     measure: Option<Measure>,
 }
@@ -39,6 +44,8 @@ impl Deck {
             rows: Vec::new(),
             gap: Pixels::ZERO,
             across: false,
+            held: false,
+            keys: None,
             draw: None,
             measure: None,
         }
@@ -46,6 +53,21 @@ impl Deck {
 
     pub fn across(mut self) -> Self {
         self.across = true;
+        self
+    }
+
+    /// Makes the rows anchors of the `Hold` the deck scrolls under, so the row at the region's
+    /// edge stays there when the region changes width.
+    pub fn hold(mut self) -> Self {
+        self.held = true;
+        self
+    }
+
+    /// Like `hold`, for a grid whose rows regroup their items as it reflows. `keys` names the
+    /// first item of each row, so the row that comes to hold the item at the edge is the anchor.
+    pub fn hold_items(mut self, keys: impl IntoIterator<Item = usize>) -> Self {
+        self.held = true;
+        self.keys = Some(keys.into_iter().collect());
         self
     }
 
@@ -97,16 +119,8 @@ impl Styled for Deck {
     }
 }
 
-impl IntoElement for Deck {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Deck {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Option<Run>;
     type PrepaintState = Vec<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
@@ -139,7 +153,16 @@ impl Element for Deck {
         style.flex_shrink = 0.;
         style.refine(&self.style);
 
-        (window.request_layout(style, [], cx), ())
+        let layout = window.request_layout(style, [], cx);
+        let run = self.held.then(|| Run {
+            rows: self.rows.clone(),
+            gap: self.gap,
+            keys: self.keys.clone(),
+        });
+        if let Some(run) = &run {
+            register_run(&self.id, layout, run.clone(), self.across, cx);
+        }
+        (layout, run)
     }
 
     fn prepaint(
@@ -147,7 +170,7 @@ impl Element for Deck {
         id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        run: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -156,6 +179,9 @@ impl Element for Deck {
             true => bounds.origin.x,
             false => bounds.origin.y,
         };
+        if let Some(run) = run {
+            mark_run(&self.id, run, lead, across, cx);
+        }
         if let Some(measure) = &self.measure {
             measure(lead, window, cx);
         }
@@ -169,10 +195,12 @@ impl Element for Deck {
             true => Viewport {
                 top: view.origin.x - lead,
                 height: view.size.width,
+                ..Viewport::default()
             },
             false => Viewport {
                 top: view.origin.y - lead,
                 height: view.size.height,
+                ..Viewport::default()
             },
         };
         let tops = tops(&self.rows, self.gap);
@@ -184,6 +212,7 @@ impl Element for Deck {
             Viewport {
                 top: viewport.top - reach,
                 height: viewport.height + reach * 2.,
+                ..Viewport::default()
             },
         );
 
@@ -215,10 +244,38 @@ impl Element for Deck {
             element.prepaint_at(origin, window, cx);
             built.push(element);
         }
-        let unseen: Vec<usize> = near.filter(|index| !shown.contains(index)).collect();
-        if !unseen.is_empty() {
-            let turn = next_turn(id, window);
-            prefetch(draw(unseen[turn % unseen.len()], window, cx), window, cx);
+        let unseen: Vec<usize> = near
+            .clone()
+            .filter(|index| !shown.contains(index))
+            .collect();
+        if !unseen.is_empty()
+            && let Some(id) = id
+        {
+            let seen = Reach {
+                shown,
+                near,
+                rows: self.rows.len(),
+                epoch: artwork_epoch(),
+            };
+            window.with_element_state::<Prefetched, _>(id, |prefetched, window| {
+                let mut prefetched = prefetched.unwrap_or_default();
+                if prefetched.reach.as_ref() != Some(&seen) {
+                    prefetched.reach = Some(seen);
+                    prefetched.ready.clear();
+                }
+                let pending: Vec<usize> = unseen
+                    .into_iter()
+                    .filter(|index| !prefetched.ready.contains(index))
+                    .collect();
+                if !pending.is_empty() {
+                    let index = pending[prefetched.turn % pending.len()];
+                    prefetched.turn = prefetched.turn.wrapping_add(1);
+                    if prefetch(draw(index, window, cx), window, cx) {
+                        prefetched.ready.push(index);
+                    }
+                }
+                ((), prefetched)
+            });
         }
         built
     }
@@ -239,17 +296,25 @@ impl Element for Deck {
     }
 }
 
-/// Counts the frames a deck has prefetched on, so each frame picks the next unseen row. Building
-/// every unseen row on every frame cost as much as the rows on screen, and the covers they ask
-/// for queue behind a handful of load slots anyway.
-fn next_turn(id: Option<&GlobalElementId>, window: &mut Window) -> usize {
-    let Some(id) = id else {
-        return 0;
-    };
-    window.with_element_state::<usize, _>(id, |turn, _| {
-        let turn = turn.unwrap_or_default();
-        (turn, turn.wrapping_add(1))
-    })
+/// What a deck prefetches across frames. Each frame picks the next unseen row in turn, since
+/// building every unseen row on every frame cost as much as the rows on screen, and the covers
+/// they ask for queue behind a handful of load slots anyway. A row whose covers were all ready
+/// is skipped until the reach it was prefetched in changes.
+#[derive(Default)]
+struct Prefetched {
+    turn: usize,
+    reach: Option<Reach>,
+    ready: Vec<usize>,
+}
+
+/// The rows a deck shows and reaches and the state of the cover cache, which together decide
+/// what a prefetched row loads.
+#[derive(PartialEq)]
+struct Reach {
+    shown: Range<usize>,
+    near: Range<usize>,
+    rows: usize,
+    epoch: u64,
 }
 
 fn tops(rows: &[Pixels], gap: Pixels) -> Vec<Pixels> {
@@ -336,6 +401,7 @@ mod tests {
             Viewport {
                 top: px(500.),
                 height: px(200.),
+                ..Viewport::default()
             },
         );
 
@@ -356,6 +422,7 @@ mod tests {
                 Viewport {
                     top: px(0.),
                     height: px(800.),
+                    ..Viewport::default()
                 }
             ),
             0..2
@@ -382,6 +449,7 @@ mod tests {
                 Viewport {
                     top: px(0.),
                     height: px(800.),
+                    ..Viewport::default()
                 }
             ),
             0..0

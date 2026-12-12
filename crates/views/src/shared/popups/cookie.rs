@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
+use gpui::accesskit::Role;
 use gpui::{App, Entity, IntoElement, RenderOnce, Window, div, prelude::*, px};
 use i18n::{FluentArgs, Value as _, lookup, t};
-use ui::{ActiveTheme as _, Button, Input, Modal, Text};
+use ui::{ActiveTheme as _, Button, Field, Form, Input, Modal, Text};
 
 use crate::shared::steps::steps;
 
@@ -46,6 +47,25 @@ const APPLE: Guide = Guide {
     note: "login-cookie-apple-note",
 };
 
+/// SoundCloud's session renews itself only from the whole header: the access token alone lasts
+/// a day, and the cookie that renews it is `HttpOnly`, so the storage view hides it.
+const SOUNDCLOUD: Guide = Guide {
+    url: "https://soundcloud.com",
+    title: "login-cookie-header-title",
+    hint: "login-cookie-hint",
+    steps: [
+        "login-cookie-named-step-1",
+        "login-cookie-step-2",
+        "login-cookie-apple-step-3",
+        "login-cookie-step-4",
+    ],
+    note: "login-cookie-apple-note",
+};
+
+const NETEASE: Guide = Guide {
+    url: "https://music.163.com",
+    ..DEEZER
+};
 const DEEZER: Guide = Guide {
     url: "https://www.deezer.com",
     title: "login-cookie-named-title",
@@ -59,11 +79,6 @@ const DEEZER: Guide = Guide {
     note: "login-cookie-named-note",
 };
 
-const NETEASE: Guide = Guide {
-    url: "https://music.163.com",
-    ..DEEZER
-};
-
 /// The guide for a provider slug. YouTube's is the fallback: pasting a whole request header
 /// needs no cookie name, so its wording fits any header paste.
 fn guide(slug: &str) -> &'static Guide {
@@ -71,6 +86,7 @@ fn guide(slug: &str) -> &'static Guide {
         "apple" => &APPLE,
         "deezer" => &DEEZER,
         "netease" => &NETEASE,
+        "soundcloud" => &SOUNDCLOUD,
         _ => &YOUTUBE,
     }
 }
@@ -79,9 +95,10 @@ fn guide(slug: &str) -> &'static Guide {
 /// YouTube's header flow needs neither, so it carries no entry here.
 fn named(slug: &str) -> Option<(&'static str, &'static str)> {
     match slug {
+        "netease" => Some(("music.163.com", "MUSIC_U")),
         "deezer" => Some(("www.deezer.com", "arl")),
         "apple" => Some(("music.apple.com", "media-user-token")),
-        "netease" => Some(("music.163.com", "MUSIC_U")),
+        "soundcloud" => Some(("soundcloud.com", "oauth_token")),
         _ => None,
     }
 }
@@ -139,6 +156,7 @@ impl RenderOnce for CookiePrompt {
             cancel,
         } = self;
         let dismissed = cancel.clone();
+        let (submitted, escaped) = (submit.clone(), cancel.clone());
         let theme = *cx.theme();
         let guide = guide(slug);
 
@@ -163,13 +181,29 @@ impl RenderOnce for CookiePrompt {
             ))
             .child(
                 div()
+                    .id("cookie-note")
+                    .role(Role::Paragraph)
+                    .aria_label(lookup(guide.note, Some(&args)))
                     .child(lookup(guide.note, Some(&args)))
                     .flex_1()
                     .min_w_0()
                     .text_size(theme.text(Text::Small))
                     .text_color(theme.muted_foreground),
             )
-            .child(secret)
+            .child(
+                Form::new("cookie-form")
+                    .field(Field::new(&secret, cx))
+                    .on_submit(move |_, window, cx| {
+                        if let Some(submit) = &submitted {
+                            submit(&(), window, cx);
+                        }
+                    })
+                    .on_dismiss(move |_, window, cx| {
+                        if let Some(cancel) = &escaped {
+                            cancel(&(), window, cx);
+                        }
+                    }),
+            )
             .action(
                 Button::new("cancel-cookies")
                     .ghost()

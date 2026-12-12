@@ -4,19 +4,20 @@
 
 use std::cell::RefCell;
 
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, Pixels, SharedString, Window, div, px, relative,
-    svg,
+    AnyElement, Context, Div, FontWeight, Hsla, Pixels, SharedString, Stateful, Window, div, px,
+    relative, svg,
 };
 use i18n::t;
 use music::{Encoding, Normalisation};
 use state::{Following, SignalPath};
-use ui::{ActiveTheme as _, Text, tabular};
+use ui::{ActiveTheme as _, Label, Text, tabular};
 
 use crate::screens::settings::SettingsView;
 use crate::shared::equalizer::sound_name;
-use crate::shared::{provider_brand, provider_logo};
+use crate::shared::marks::ProviderMark;
 
 /// How large a step's icon draws, and the chevron between two steps.
 const ICON: Pixels = px(16.);
@@ -91,22 +92,28 @@ pub(in crate::screens::settings) fn preview(
         .playback
         .read(cx)
         .track()
-        .and_then(|track| track.id.as_deref())
-        .and_then(|id| session.slug_for(id))
+        .and_then(|track| track.id.as_ref())
+        .and_then(|id| session.track_slug(id))
         .or_else(|| session.provider_slug());
     let name = view
         .playback
         .read(cx)
         .track()
-        .and_then(|track| track.id.as_deref())
+        .and_then(|track| track.id.as_ref())
         .and_then(|id| session.provider_for(id))
         .map(|provider| provider.name())
         .or_else(|| session.provider_name());
 
+    // Soloist plays Spotify on its own, so the path skips Sonora's equalizer and resampler
+    let direct = match &track {
+        Some(track) => track.direct,
+        None => view.soloist_plays(cx),
+    };
+
     let mut steps = Vec::new();
     steps.push(Step {
-        icon: slug.map_or("icons/music.svg", provider_logo),
-        tint: slug.map(|slug| provider_brand(slug, cx)),
+        icon: slug.map_or("icons/music.svg", |slug| ProviderMark::of(slug).logo()),
+        tint: slug.map(|slug| ProviderMark::of(slug).brand(cx)),
         label: name.map_or_else(|| t!("settings-signal-source"), SharedString::from),
         detail: Some(track.as_ref().map_or_else(
             || t!("settings-output-idle"),
@@ -116,7 +123,6 @@ pub(in crate::screens::settings) fn preview(
     let normalised = match track.as_ref().map(|track| track.normalisation) {
         Some(Normalisation::Off) => None,
         Some(Normalisation::Gain(db)) => Some(Some(db)),
-        Some(Normalisation::Limited) => Some(None),
         None => view.settings.read(cx).normalisation().then_some(None),
     };
     if let Some(gain) = normalised {
@@ -124,10 +130,18 @@ pub(in crate::screens::settings) fn preview(
             icon: "icons/gauge.svg",
             tint: None,
             label: t!("settings-signal-normalized"),
-            detail: gain.map(|db| t!("settings-signal-gain", db = signed(db))),
+            detail: gain.map(|db| t!("unit-db", value = signed(db))),
         });
     }
-    if view.equalizer.read(cx).enabled() {
+    if direct {
+        steps.push(Step {
+            icon: "icons/headphones.svg",
+            tint: None,
+            label: t!("settings-signal-soloist"),
+            detail: None,
+        });
+    }
+    if view.equalizer.read(cx).enabled() && !direct {
         steps.push(Step {
             icon: "icons/sliders-horizontal.svg",
             tint: None,
@@ -144,36 +158,51 @@ pub(in crate::screens::settings) fn preview(
         });
     }
     let outputs = view.outputs.read(cx);
-    let device = outputs.current();
+    let device = outputs.current().filter(|_| !direct);
+    let listed = |id: &str| {
+        outputs
+            .devices()
+            .iter()
+            .find(|option| option.id == id)
+            .map(|option| option.label.clone())
+    };
+    // Soloist plays on the picked device when it can share it and the device is there, and on
+    // the system's default otherwise
+    let label = match device {
+        Some(device) => Some(listed(&device.id).unwrap_or_else(|| device.name.clone())),
+        None => outputs.shared().filter(|_| direct).and_then(listed),
+    };
     steps.push(Step {
         icon: "icons/speaker.svg",
         tint: None,
-        label: device
-            .map(|device| {
-                outputs
-                    .devices()
-                    .iter()
-                    .find(|option| option.id == device.id)
-                    .map_or_else(|| device.name.clone(), |option| option.label.clone())
-            })
-            .map_or_else(|| t!("settings-output-device-system"), SharedString::from),
-        detail: outputs.rate(cx).map(rate),
+        label: label.map_or_else(|| t!("settings-output-device-system"), SharedString::from),
+        detail: device.map(|device| rate(device.format.rate)),
     });
     let perfect = path
         .as_ref()
         .is_some_and(|path| path.track.is_some() && path.changes().is_empty());
 
     let count = steps.len();
-    let mut row = div().flex().items_center().gap_2().w_full();
+    let mut row = div()
+        .id("signal-path")
+        .role(Role::List)
+        .aria_label(t!("settings-signal-path"))
+        .flex()
+        // every step stands as tall as the tallest, the one with a figure under its name
+        .items_stretch()
+        .gap_2()
+        .w_full();
     for (index, step) in steps.into_iter().enumerate() {
-        row = row.child(node(step, cx));
+        row = row.child(node(step, (index, count), cx));
         if index + 1 < count {
             row = row.child(
-                svg()
-                    .path(icons::path("icons/chevron-right.svg"))
-                    .size(CHEVRON)
-                    .flex_none()
-                    .text_color(theme.muted_foreground.opacity(CHEVRON_STRENGTH)),
+                div().flex().flex_none().items_center().child(
+                    svg()
+                        .path(icons::path("icons/chevron-right.svg"))
+                        .size(CHEVRON)
+                        .flex_none()
+                        .text_color(theme.muted_foreground.opacity(CHEVRON_STRENGTH)),
+                ),
             );
         }
     }
@@ -202,23 +231,38 @@ pub(in crate::screens::settings) fn preview(
                                 .size(theme.text(Text::Tiny))
                                 .text_color(theme.primary),
                         )
-                        .child(t!("equalizer-status-bit-perfect")),
+                        .child(
+                            Label::new(t!("equalizer-status-bit-perfect"))
+                                .spoken("signal-bit-perfect"),
+                        ),
                 )
             })
             .into_any_element(),
     )
 }
 
-/// One step as a small tile: the icon over what it is, with its figure under that.
-fn node(step: Step, cx: &gpui::App) -> Div {
+/// One step as a small tile: the icon over what it is, with its figure under that when it has
+/// one. The tiles share the row's width equally and what a tile holds sits in its middle, so a
+/// step with no figure does not leave a gap at its foot. Screen readers hear it as one item of
+/// the path, named by what it is and described by its figure.
+fn node(step: Step, (index, count): (usize, usize), cx: &gpui::App) -> Stateful<Div> {
     let theme = cx.theme();
 
     div()
-        .flex_auto()
+        .id(SharedString::from(format!("signal-step-{}", step.icon)))
+        .role(Role::ListItem)
+        .aria_label(step.label.clone())
+        .when_some(step.detail.clone(), |this, detail| {
+            this.aria_description(detail)
+        })
+        .aria_position_in_set(index + 1)
+        .aria_size_of_set(count)
+        .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .items_center()
+        .justify_center()
         .gap_1()
         .py_3()
         .px_2()
@@ -241,15 +285,17 @@ fn node(step: Step, cx: &gpui::App) -> Div {
                 .font_weight(FontWeight::MEDIUM)
                 .child(step.label),
         )
-        .child(
-            div()
-                .max_w_full()
-                .truncate()
-                .text_size(theme.text(Text::Tiny))
-                .text_color(theme.muted_foreground)
-                .font_features(tabular())
-                .child(step.detail.unwrap_or_else(|| "\u{a0}".into())),
-        )
+        .when_some(step.detail, |tile, detail| {
+            tile.child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(theme.text(Text::Tiny))
+                    .text_color(theme.muted_foreground)
+                    .font_features(tabular())
+                    .child(detail),
+            )
+        })
 }
 
 /// What the source step says of the track playing: its rate, then the bit rate a lossy stream
@@ -262,7 +308,7 @@ fn source(rate_hz: u32, encoding: Option<Encoding>) -> SharedString {
             | Encoding::Vorbis { kbps }
             | Encoding::Mp3 { kbps }
             | Encoding::Opus { kbps },
-        ) => Some(t!("settings-signal-kbps", kbps = i64::from(kbps))),
+        ) => Some(t!("unit-kbps", value = i64::from(kbps))),
         Some(Encoding::Flac { depth, .. } | Encoding::Alac { depth } | Encoding::Pcm { depth }) => {
             Some(t!("settings-signal-bits", depth = i64::from(depth)))
         }
@@ -280,7 +326,7 @@ fn source(rate_hz: u32, encoding: Option<Encoding>) -> SharedString {
 
 /// A rate as the steps show it, 44.1 kHz.
 fn rate(rate: u32) -> SharedString {
-    t!("settings-signal-khz", khz = khz(rate))
+    t!("unit-khz", value = khz(rate))
 }
 
 /// A rate in kilohertz, 44.1 rather than 44.100.

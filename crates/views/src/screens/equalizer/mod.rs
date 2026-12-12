@@ -1,7 +1,8 @@
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable as _, Pixels, Render,
-    ScrollHandle, SharedString, StyleRefinement, Task, WeakEntity, Window, div,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable as _, Render, ScrollHandle,
+    SharedString, StyleRefinement, Task, Window, div,
 };
 use i18n::t;
 use music::equalizer::{Curve, MAX_FILTERS, PREAMP_RANGE, Preamp, Preset, TONE_RANGE, Tone};
@@ -11,14 +12,16 @@ use state::{
     AppSettings, Equalizer, Outputs, RuleDevice, Signal, Sonora, Sound, equalizer_profile_label,
 };
 use ui::{
-    ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, Input, Lazy, MenuItem, Modal, Picker,
-    Popovers, Room, Scrollbar, Scrubber, ScrubberState, Submit, Switch, TabBar,
+    ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, Field, Form, Input, Lazy, MenuItem, Modal,
+    Picker, Popovers, Room, Scrollbar, Scrubber, ScrubberState, Submit, Switch, TabBar,
 };
 
 use crate::chrome::Chrome;
 use crate::screens::settings::{self, Row};
 use crate::shared::confirm::{self, Confirm};
+use crate::shared::device_menu::DeviceMenu;
 use crate::shared::equalizer::{preset_key, sound_picker};
+use crate::shared::part::Part;
 
 use graph::{EqualizerGraph, EqualizerSpectrum};
 use meter::OutputMeter;
@@ -70,6 +73,8 @@ pub(crate) struct EqualizerView {
     /// The device and the sound chosen in the row that adds a device rule, until it is added.
     rule_device: Option<RuleDevice>,
     rule_sound: Option<Sound>,
+    /// The add row's device menu, the same one the output picker opens.
+    device_menu: DeviceMenu,
     /// The name dialog's own focus, and what had focus before it opened, given back on close.
     focus: FocusHandle,
     restore: Option<FocusHandle>,
@@ -145,59 +150,9 @@ impl Shelf {
 /// The parts of the page that are views of their own.
 #[derive(Clone)]
 struct Parts {
-    controls: Entity<Part>,
-    below: Entity<Part>,
-    advanced: Entity<Part>,
-}
-
-/// What a part draws, from the page's own state.
-type Build = fn(&mut EqualizerView, &mut Window, &mut Context<EqualizerView>) -> AnyElement;
-
-/// A part of the page drawn as a view of its own and laid out cached. The spectrum and the meter
-/// redraw the page every frame, and a cached part is not built again then. It redraws when the
-/// page notifies, and stands as tall as its content measured the last time it drew.
-struct Part {
-    page: WeakEntity<EqualizerView>,
-    build: Build,
-    height: Pixels,
-}
-
-impl Part {
-    fn new(page: &Entity<EqualizerView>, build: Build, cx: &mut Context<Self>) -> Self {
-        cx.observe(page, |_, _, cx| cx.notify()).detach();
-        Self {
-            page: page.downgrade(),
-            build,
-            height: Pixels::ZERO,
-        }
-    }
-}
-
-impl Render for Part {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let build = self.build;
-        let content = self
-            .page
-            .update(cx, |page, cx| build(page, window, cx))
-            .unwrap_or_else(|_| div().into_any_element());
-        let part = cx.entity().downgrade();
-        div()
-            .w_full()
-            .when(self.height == Pixels::ZERO, |this| this.invisible())
-            .child(content)
-            .on_children_prepainted(move |bounds, _, cx| {
-                let Some(height) = bounds.first().map(|bounds| bounds.size.height) else {
-                    return;
-                };
-                part.update(cx, |part, cx| {
-                    if part.height != height {
-                        part.height = height;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            })
-    }
+    controls: Entity<Part<EqualizerView>>,
+    below: Entity<Part<EqualizerView>>,
+    advanced: Entity<Part<EqualizerView>>,
 }
 
 impl EqualizerView {
@@ -211,7 +166,7 @@ impl EqualizerView {
         let outputs = Sonora::global(cx).outputs.clone();
         let id = cx.entity_id();
         let preamp = cx.new(|cx| {
-            Input::new("", cx)
+            Input::new("equalizer-decibels", cx)
                 .compact()
                 .align_end()
                 .suffix("equalizer-decibels")
@@ -250,6 +205,7 @@ impl EqualizerView {
             naming: None,
             rule_device: None,
             rule_sound: None,
+            device_menu: DeviceMenu::new(cx),
             focus: cx.focus_handle(),
             restore: None,
             shown: None,
@@ -466,27 +422,23 @@ impl EqualizerView {
     /// The Simple and Advanced switch, at the end of the sound group's heading. The choice is
     /// remembered across launches.
     fn mode(&self, advanced: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mode = |id: &'static str, label: SharedString, choice: bool| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .selected(advanced == choice)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.update(cx, |settings, cx| {
-                        settings.set_equalizer_advanced(choice, cx)
-                    })
-                }))
-        };
-        let modes = [
-            mode("equalizer-simple", t!("equalizer-simple"), false),
-            mode("equalizer-advanced", t!("equalizer-advanced"), true),
-        ];
-
-        TabBar::new("equalizer-mode")
-            .flex_none()
-            .items(modes)
-            .into_any_element()
+        TabBar::segmented(
+            "equalizer-mode",
+            [
+                (false, t!("equalizer-simple")),
+                (true, t!("equalizer-advanced")),
+            ],
+            advanced,
+            cx.listener(|this, choice: &bool, _, cx| {
+                let choice = *choice;
+                this.settings.update(cx, |settings, cx| {
+                    settings.set_equalizer_advanced(choice, cx)
+                })
+            }),
+        )
+        .name(t!("equalizer-mode"))
+        .flex_none()
+        .into_any_element()
     }
 
     /// The top of the sound group: its heading, then the one picker for every preset and profile
@@ -509,7 +461,7 @@ impl EqualizerView {
             .left()
             .width(width)
             .map(|picker| match room {
-                Room::Wide | Room::Vast => picker.w(width),
+                Room::Wide | Room::Vast | Room::Grand => picker.w(width),
                 Room::Roomy => picker.flex_1().min_w_0(),
                 Room::Tight | Room::Snug => match advanced {
                     true => picker.w_full(),
@@ -524,7 +476,7 @@ impl EqualizerView {
             .items_center()
             .gap_1()
             .child(
-                action("equalizer-undo", "icons/undo-2.svg", "equalizer-undo")
+                action("equalizer-undo", "icons/undo-2.svg", "common-undo")
                     .disabled(!undo)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.equalizer
@@ -532,7 +484,7 @@ impl EqualizerView {
                     })),
             )
             .child(
-                action("equalizer-redo", "icons/redo-2.svg", "equalizer-redo")
+                action("equalizer-redo", "icons/redo-2.svg", "common-redo")
                     .disabled(!redo)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.equalizer
@@ -574,12 +526,14 @@ impl EqualizerView {
                     .gap_x_2()
                     .gap_y_3()
                     .child(picker)
-                    .child(Switch::new("equalizer-enabled", on).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.equalizer
-                                .update(cx, |equalizer, cx| equalizer.set_enabled(!on, cx))
-                        },
-                    )))
+                    .child(
+                        Switch::new("equalizer-enabled", on)
+                            .name(t!("settings-equalizer"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.equalizer
+                                    .update(cx, |equalizer, cx| equalizer.set_enabled(!on, cx))
+                            })),
+                    )
                     .child(history)
                     .children(manage),
             )
@@ -606,7 +560,8 @@ impl EqualizerView {
             .child(card(&view, "equalizer-filters", |this, window, cx| {
                 let row = settings::Layout::of(window, cx).room();
                 let filters = this.filters(row.fits(Room::Roomy), cx);
-                form(filters, cx).into_any_element()
+                let fields = this.filter_focus(cx);
+                form("equalizer-filters-form", filters, fields, cx).into_any_element()
             }))
             .child(card(&view, "equalizer-rules", |this, _, cx| this.rules(cx)))
             .child(card(&view, "equalizer-transfer", |this, _, cx| {
@@ -647,20 +602,30 @@ impl EqualizerView {
             false => figure(gain, 1),
         };
 
-        let slider = div().w(theme.metrics.cover * TONE_SLIDER).child(
-            Scrubber::new(state, ((gain - low) / (high - low)) as f32)
-                .colors(theme.muted, theme.muted, theme.foreground)
-                .on_move(cx.listener(move |this, fraction: &f32, _, cx| {
-                    let gain = tone_gain(*fraction);
-                    let tone = shelf.with(this.equalizer.read(cx).tone(), gain);
-                    this.equalizer
-                        .update(cx, |equalizer, cx| equalizer.glide_tone(tone, cx));
-                })),
-        );
+        let slider = div()
+            .id(match shelf {
+                Shelf::Bass => "equalizer-bass-slider",
+                Shelf::Treble => "equalizer-treble-slider",
+            })
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .w(theme.metrics.cover * TONE_SLIDER)
+            .child(
+                Scrubber::new(state, ((gain - low) / (high - low)) as f32)
+                    .name(title.clone())
+                    .value(t!("unit-db", value = signed.clone()))
+                    .colors(theme.muted, theme.muted, theme.foreground)
+                    .on_move(cx.listener(move |this, fraction: &f32, _, cx| {
+                        let gain = tone_gain(*fraction);
+                        let tone = shelf.with(this.equalizer.read(cx).tone(), gain);
+                        this.equalizer
+                            .update(cx, |equalizer, cx| equalizer.glide_tone(tone, cx));
+                    })),
+            );
         let value = Button::new(reset)
             .small()
             .w(theme.metrics.cover * TONE_VALUE)
-            .label(t!("equalizer-decibels-value", db = signed))
+            .label(t!("unit-db", value = signed))
             .tooltip("equalizer-tone-reset")
             .disabled(gain == 0.)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -695,6 +660,7 @@ impl EqualizerView {
                 false => t!("equalizer-preamp-manual"),
             },
         )
+        .name(t!("equalizer-preamp"))
         .width(Picker::NARROW)
         .items(
             [
@@ -707,13 +673,19 @@ impl EqualizerView {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_preamp(choice, cx)))
             }),
         );
+        let level = t!("unit-db", value = figure(resolved, 1));
         let value = match auto {
             true => figure_cell(
-                t!("equalizer-decibels-value", db = figure(resolved, 1)),
+                "equalizer-preamp-value",
+                level.clone(),
+                level,
                 theme.metrics.cover * FIELD,
                 cx,
             ),
             false => div()
+                .id("equalizer-preamp-field")
+                .role(Role::Group)
+                .aria_label(t!("equalizer-preamp-level"))
                 .flex_none()
                 .w(theme.metrics.cover * FIELD)
                 .child(self.preamp.clone())
@@ -727,7 +699,14 @@ impl EqualizerView {
             .child(value)
             .into_any_element();
 
-        form(Row::new(t!("equalizer-preamp"), controls), cx).into_any_element()
+        let preamp = vec![self.preamp.read(cx).focus_handle(cx)];
+        form(
+            "equalizer-preamp-form",
+            Row::new(t!("equalizer-preamp"), controls),
+            preamp,
+            cx,
+        )
+        .into_any_element()
     }
 
     /// The dialog that names a profile, titled for saving or renaming.
@@ -739,7 +718,7 @@ impl EqualizerView {
         let theme = *cx.theme();
         let modal = Modal::new("equalizer-name-dialog", title)
             .w(theme.metrics.cover * DIALOG)
-            .child(self.name.clone())
+            .child(Form::new("equalizer-name-form").field(Field::new(&self.name, cx)))
             .action(
                 Button::new("equalizer-name-cancel")
                     .ghost()
@@ -791,7 +770,7 @@ impl Render for EqualizerView {
         let sound = div()
             .flex()
             .flex_col()
-            .child(shown(&parts.controls, cx))
+            .child(Part::shown(&parts.controls, cx))
             .child(
                 div()
                     .relative()
@@ -809,62 +788,68 @@ impl Render for EqualizerView {
                         .mt_3(),
                 ),
             )
-            .child(shown(&parts.below, cx));
+            .child(Part::shown(&parts.below, cx));
         let body = div()
             .flex()
             .flex_col()
             .gap(settings::GROUPS)
             .child(sound)
-            .when(advanced, |this| this.child(shown(&parts.advanced, cx)));
+            .when(advanced, |this| {
+                this.child(Part::shown(&parts.advanced, cx))
+            });
 
-        settings::frame(
-            &Destination::Equalizer,
-            None,
-            "equalizer-page",
-            &self.scrollbar,
-            body,
-            window,
-            cx,
-        )
-        .children(self.name_dialog(cx))
+        div()
+            .relative()
+            .size_full()
+            .child(
+                settings::SettingsFrame::new(
+                    "equalizer-page",
+                    &self.scrollbar,
+                    Destination::Equalizer,
+                )
+                .child(body),
+            )
+            .children(self.name_dialog(cx))
     }
-}
-
-/// `part` laid out cached at the height it measured.
-fn shown(part: &Entity<Part>, cx: &App) -> impl IntoElement + use<> {
-    let height = part.read(cx).height;
-    part.clone()
-        .cached(StyleRefinement::default().w_full().h(height))
 }
 
 /// A group's heading as every settings page draws it, its icon before an uppercase eyebrow, with
 /// `action` at the end of its line when the group has one.
-fn heading(key: &'static str, icon: &'static str, action: Option<AnyElement>, cx: &App) -> Div {
+fn heading(
+    key: &'static str,
+    icon: &'static str,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> gpui::Stateful<Div> {
     let theme = cx.theme();
+    let label = i18n::lookup(key, None);
     div()
+        .id(SharedString::from(key))
+        .role(Role::Heading)
+        .aria_level(2)
+        .aria_label(label.clone())
         .flex()
         .items_center()
         .justify_between()
         .gap_4()
         .mb(theme.metrics.pad)
-        .child(settings::group_heading(i18n::lookup(key, None), Some(icon), cx).mb_0())
+        .child(ui::Label::new(label).eyebrow().icon(icon))
         .children(action)
 }
 
-/// Gives `content` the form keys of the number fields in it: Enter commits the focused field and
-/// Escape puts it back.
-fn form(content: impl IntoElement, cx: &mut Context<EqualizerView>) -> Div {
-    div()
-        .key_context(FORM_CONTEXT)
-        .on_action(cx.listener(|this, _: &Submit, window, cx| {
-            cx.stop_propagation();
-            this.submit(window, cx);
-        }))
-        .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-            cx.stop_propagation();
-            this.revert(window, cx);
-        }))
+/// Gives `content` the form keys of the number fields in it: Enter commits the focused field,
+/// Escape puts it back and Tab moves along `fields`, committing the one it leaves.
+fn form(
+    id: &'static str,
+    content: impl IntoElement,
+    fields: Vec<FocusHandle>,
+    cx: &mut Context<EqualizerView>,
+) -> Form {
+    Form::new(id)
+        .placed(fields)
         .child(content)
+        .on_submit(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+        .on_dismiss(cx.listener(|this, _, window, cx| this.revert(window, cx)))
 }
 
 /// An advanced group that is built and laid out only while it is on screen, so scrolling the

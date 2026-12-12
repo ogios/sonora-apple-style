@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{Context, Entity, Task};
-use music::{Playlist, UserDetail};
+use music::{ItemId, Playlist, UserDetail};
 use tokio::task::AbortHandle;
 
 use crate::{Io, Session, SessionEvent, join, mosaic};
@@ -16,7 +16,7 @@ pub struct Profile {
     io: Io,
     task: Option<Task<()>>,
     request: Option<AbortHandle>,
-    mosaics: HashMap<String, Task<()>>,
+    mosaics: mosaic::Tasks,
 }
 
 impl Profile {
@@ -127,19 +127,24 @@ impl Profile {
         self.open(&id, cx);
     }
 
-    fn adopt_mosaics(&mut self) -> Vec<(String, u32)> {
+    fn adopt_mosaics(&mut self) -> Vec<(ItemId, u32)> {
         let Some(user) = self.user.as_mut() else {
             return Vec::new();
         };
 
+        let cache = mosaic::cache();
         let mut wanted = Vec::new();
         for playlist in Arc::make_mut(user).playlists.iter_mut() {
-            if playlist.cover.is_some() {
+            if playlist
+                .cover
+                .as_deref()
+                .is_some_and(|cover| cache.available(cover))
+            {
                 continue;
             }
-            match mosaic::cached(&playlist.id, playlist.track_count) {
-                Some(cover) => playlist.cover = Some(cover),
-                None => wanted.push((playlist.id.clone(), playlist.track_count)),
+            playlist.cover = cache.cached(&playlist.id, playlist.track_count);
+            if playlist.cover.is_none() {
+                wanted.push((playlist.id.clone(), playlist.track_count));
             }
         }
 
@@ -147,40 +152,28 @@ impl Profile {
     }
 
     fn build_mosaics(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.adopt_mosaics();
+        let wanted: Vec<_> = self
+            .adopt_mosaics()
+            .into_iter()
+            .filter(|(id, _)| !self.mosaics.contains_key(id))
+            .collect();
         let Some(client) = self.session.read(cx).client() else {
             return;
         };
-
-        for (id, stamp) in wanted {
-            if self.mosaics.contains_key(&id) {
-                continue;
-            }
-
-            let io = self.io.clone();
-            let client = client.clone();
-            let asked = id.clone();
-            let key = id.clone();
-            let task = cx.spawn(async move |this, cx| {
-                let covers = join(
-                    io.spawn(async move { client.playlist_covers(&asked, mosaic::TILES).await }),
-                )
-                .await;
-                match covers {
-                    Ok(covers) => {
-                        this.update(cx, |this, cx| this.paint_mosaic(id, stamp, covers, cx))
-                            .ok();
-                    }
-                    Err(error) => log::warn!("profile: cannot read playlist covers: {error:#}"),
-                }
-            });
-            self.mosaics.insert(key, task);
-        }
+        self.mosaics.extend(mosaic::fetch_covers(
+            &self.io,
+            client,
+            wanted,
+            None,
+            |this| &mut this.mosaics,
+            Self::paint_mosaic,
+            cx,
+        ));
     }
 
     fn paint_mosaic(
         &mut self,
-        id: String,
+        id: ItemId,
         stamp: u32,
         covers: Vec<String>,
         cx: &mut Context<Self>,
@@ -190,38 +183,26 @@ impl Profile {
             return;
         }
 
-        let io = self.io.clone();
-        let http = cx.http_client();
-        let built_for = id.clone();
-        let key = id.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let built =
-                join(io.spawn(async move { mosaic::build(http, &built_for, stamp, covers).await }))
-                    .await;
-
-            this.update(cx, |this, cx| {
-                this.mosaics.remove(&id);
-                match built {
-                    Ok(cover) => {
-                        this.set_playlist_cover(&id, cover);
-                        cx.notify();
-                    }
-                    Err(error) => log::warn!("profile: cannot build a mosaic: {error:#}"),
-                }
-            })
-            .ok();
-        });
-        self.mosaics.insert(key, task);
+        let task = mosaic::paint(
+            &self.io,
+            id.clone(),
+            stamp,
+            covers,
+            |this| &mut this.mosaics,
+            Self::set_playlist_cover,
+            cx,
+        );
+        self.mosaics.insert(id, task);
     }
 
-    fn set_playlist_cover(&mut self, id: &str, cover: String) {
+    fn set_playlist_cover(&mut self, id: &ItemId, cover: String) {
         let Some(user) = self.user.as_mut() else {
             return;
         };
         if let Some(playlist) = Arc::make_mut(user)
             .playlists
             .iter_mut()
-            .find(|playlist| playlist.id == id)
+            .find(|playlist| playlist.id == *id)
         {
             playlist.cover = Some(cover);
         }

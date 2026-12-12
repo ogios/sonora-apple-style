@@ -1,18 +1,30 @@
 use std::cmp::Ordering;
-use ui::{ActiveTheme as _, Filter, FilterChange, FlagAxis};
+use ui::{ActiveTheme as _, Filter, FilterChange, FlagAxis, RangeAxis, Unit};
 
+use gpui::prelude::*;
 use gpui::{AnyElement, App, Entity, TextAlign};
 use i18n::t;
+use music::ItemId;
 use music::Playlist;
-use router::Destination;
-use state::{Collection, Library, LibraryPart, Network, Origin, Playback, Shelf, Sonora};
+use state::{
+    Collection, Folder, Library, LibraryPart, LibraryState, Network, Origin, Playback, Shelf,
+    Sonora,
+};
 use ui::rank::{ESSENTIAL, HANDY, NICE, SPARE};
-use ui::{Cell, ColumnSpec, Menu, Pin, TableSource, Width};
+use ui::{Cell, ColumnSpec, Menu, Pin, PinKind, Sort, TableSource, Width};
 
-use crate::shared::cells::{self, DATE, NUMBER, TRAILING};
-use crate::shared::menus::playlist_menu;
+use crate::shared::blend::{self, Joined, Reach};
+use crate::shared::cards::{folder_pin, holding};
+use crate::shared::cells::{
+    self, ArtworkCell, DATE, IndexCell, LinkCell, NUMBER, TRAILING, TextCell,
+};
+use crate::shared::format;
+use crate::shared::menus::{Item, ItemMenu};
 use crate::shared::pins::Pinned as _;
 use crate::shared::text::{folded, holds};
+
+use super::albums::stops;
+use super::{sort_folded, sort_folded_by};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlaylistField {
@@ -70,232 +82,113 @@ const MODIFIED: ColumnSpec<PlaylistField> = ColumnSpec {
 pub(super) const COLUMNS: &[ColumnSpec<PlaylistField>] =
     &[INDEX, COVER, NAME, OWNER, MODIFIED, TRACK_COUNT];
 
-/// Which relationship to the signed-in account the playlist page shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PlaylistScope {
-    Created,
-    Saved,
-    Unknown,
-    All,
-}
-
-impl PlaylistScope {
-    pub(super) const ALL: [(Self, &'static str); 4] = [
-        (Self::Created, "library-playlists-created"),
-        (Self::Saved, "library-playlists-saved"),
-        (Self::Unknown, "library-playlists-unknown"),
-        (Self::All, "library-playlists-all"),
-    ];
-
-    /// The empty-state caption for this part of the streaming library.
-    pub(super) fn vacancy(self) -> &'static str {
-        match self {
-            Self::Created => "library-no-created-playlists",
-            Self::Saved => "library-no-saved-playlists",
-            Self::Unknown => "library-no-unknown-playlists",
-            Self::All => "library-no-playlists",
-        }
-    }
-}
-
 pub(super) struct PlaylistSource {
     library: Entity<Library>,
     playback: Entity<Playback>,
-    shelf: Shelf,
-    pub(super) scope: PlaylistScope,
+    owned: bool,
+    /// The span of track counts the Tracks filter keeps, or every playlist while it is unset.
+    tracks_span: Option<(f32, f32)>,
     /// Keep only playlists that were downloaded whole.
     downloaded: bool,
+    /// The shelf the Local only or Streaming only filter keeps the playlists to.
+    reach: Reach,
+    /// The state of the row menu's Move to folder submenu.
+    menu: ItemMenu,
 }
 
 impl PlaylistSource {
     pub(super) fn shelved(
         library: Entity<Library>,
         playback: Entity<Playback>,
-        shelf: Shelf,
+        menu: ItemMenu,
     ) -> Self {
         Self {
             library,
             playback,
-            shelf,
-            scope: match shelf {
-                Shelf::Streaming => PlaylistScope::Created,
-                Shelf::Local => PlaylistScope::All,
-            },
+            menu,
+            owned: false,
+            tracks_span: None,
             downloaded: false,
+            reach: Reach::default(),
         }
     }
 
-    fn index_cell(&self, cell: &Cell<PlaylistField>, playlist: &Playlist, cx: &App) -> AnyElement {
-        let origin = Origin::playlist(playlist.id.clone()).named(playlist.name.clone());
-        let playing = self.playback.read(cx).playing_from(&origin, cx);
-        let played = origin.clone();
-        let press = cells::toggle(&self.playback, playing, move |playback, cx| {
-            playback.play_origin(played.clone(), cx)
-        });
-
-        cells::index(cell, playing, true, None, None, press, cx)
+    /// Whether the page badges its local playlists, see `Reach::marks_local`.
+    pub(super) fn marks_local(&self, cx: &App) -> bool {
+        self.reach.marks_local(self.playlists(cx).mixed())
     }
 
     pub(super) fn at(&self, row: usize, cx: &App) -> Option<Playlist> {
-        self.playlists(cx).get(row).cloned()
+        self.playlist(row, cx).cloned()
     }
 
-    /// Only providers with creator metadata and a saved-playlist library offer ownership tabs.
-    pub(super) fn separates_ownership(&self, cx: &App) -> bool {
-        self.shelf == Shelf::Streaming
-            && Sonora::global(cx)
-                .session
-                .read(cx)
-                .capabilities()
-                .playlist_ownership
+    /// The folder at `row`, when the row is one.
+    pub(super) fn folder_at(&self, row: usize, cx: &App) -> Option<Folder> {
+        self.folder(row, cx).cloned()
     }
 
-    /// Falls back to the complete library when the provider cannot classify ownership.
-    pub(super) fn scope(&self, cx: &App) -> PlaylistScope {
-        match self.separates_ownership(cx) {
-            true => self.scope,
-            false => PlaylistScope::All,
-        }
+    /// The playlists of both shelves, the streaming ones first.
+    fn playlists<'a>(&self, cx: &'a App) -> Joined<'a, Playlist> {
+        blend::joined(self.library.read(cx), LibraryState::playlists)
     }
 
-    /// Missing creator metadata stays accessible without being called a saved playlist.
-    pub(super) fn has_unknown(&self, cx: &App) -> bool {
-        self.playlists(cx)
-            .iter()
-            .any(|playlist| !playlist.owned && playlist.owner_id.is_empty())
+    /// The top-level folders of both shelves, the streaming ones first. They take the rows after
+    /// the playlists, so a playlist keeps its row, and a selection with it, when folders arrive.
+    fn tops<'a>(&self, cx: &'a App) -> Joined<'a, ItemId> {
+        let library = self.library.read(cx);
+        Joined::new(
+            library.outline(Shelf::Streaming).top(),
+            library.outline(Shelf::Local).top(),
+        )
     }
 
-    /// Whether the extra download filter narrows the currently selected ownership scope.
-    pub(super) fn downloaded_only(&self) -> bool {
-        self.downloaded
+    fn folder<'a>(&self, row: usize, cx: &'a App) -> Option<&'a Folder> {
+        let id = self
+            .tops(cx)
+            .get(row.checked_sub(self.playlists(cx).len())?)?;
+        self.library.read(cx).outline(Shelf::of(id)).folder(id)
     }
 
-    fn playlists<'a>(&self, cx: &'a App) -> &'a [Playlist] {
-        self.library.read(cx).state(self.shelf).playlists()
-    }
-}
-
-impl TableSource for PlaylistSource {
-    type Field = PlaylistField;
-
-    fn columns(&self) -> &'static [ColumnSpec<PlaylistField>] {
-        COLUMNS
+    fn playlist<'a>(&self, row: usize, cx: &'a App) -> Option<&'a Playlist> {
+        self.playlists(cx).get(row)
     }
 
-    fn rows(&self, cx: &App) -> usize {
-        self.playlists(cx).len()
-    }
-
-    fn matches(&self, row: usize, query: &str, cx: &App) -> bool {
-        self.playlists(cx).get(row).is_some_and(|playlist| {
-            (match self.scope(cx) {
-                PlaylistScope::Created => playlist.owned,
-                PlaylistScope::Saved => !playlist.owned && !playlist.owner_id.is_empty(),
-                PlaylistScope::Unknown => !playlist.owned && playlist.owner_id.is_empty(),
-                PlaylistScope::All => true,
-            }) && (!(self.downloaded || Network::downloads_only(self.shelf, cx))
+    /// Whether `playlist` stays on the page under the filters and the `query`.
+    fn keeps(&self, playlist: &Playlist, query: &str, cx: &App) -> bool {
+        (!self.owned || playlist.owned)
+            && self.reach.keeps(&playlist.id)
+            && self.tracks_span.is_none_or(|(low, high)| {
+                let count = playlist.track_count as f32;
+                playlist.track_count > 0 && count >= low - 0.5 && count <= high + 0.5
+            })
+            && (!(self.downloaded || Network::downloads_only(Shelf::of(&playlist.id), cx))
                 || downloaded(&playlist.id, cx))
-                && (holds(&playlist.name, query) || holds(&playlist.owner, query))
-        })
+            && (holds(&playlist.name, query) || holds(&playlist.owner, query))
     }
 
-    fn filter_axes(&self, cx: &App) -> Vec<Filter> {
-        let mut axes = Vec::new();
-        // Offline mode already keeps the shelf to its downloads, so the filter would do nothing.
-        let offered = self.downloaded || !Sonora::global(cx).downloads.read(cx).is_empty();
-        if offered && !Network::downloads_only(self.shelf, cx) {
-            axes.push(Filter::Flag(FlagAxis {
-                key: "filter-downloaded",
-                label: t!("filter-downloaded"),
-                on: self.downloaded,
-            }));
-        }
-        axes
-    }
-
-    fn filter(&mut self, change: FilterChange, _cx: &App) -> bool {
-        match change {
-            FilterChange::Flag("filter-downloaded", value) => {
-                self.downloaded = value;
-                true
-            }
-            FilterChange::Reset => {
-                self.scope = PlaylistScope::All;
-                self.downloaded = false;
-                true
-            }
-            _ => false,
+    /// A folder stays while a playlist inside it does, however deep, or while the query names
+    /// the folder and either no filter is on or the filters keep something inside. A search then
+    /// never hides a match behind a folder whose name it does not mention.
+    fn keeps_folder(&self, folder: &Folder, query: &str, cx: &App) -> bool {
+        let library = self.library.read(cx);
+        let inside: Vec<&Playlist> = library
+            .outline(Shelf::of(&folder.id))
+            .playlists_in(&folder.id)
+            .into_iter()
+            .filter_map(|id| library.playlist(id))
+            .collect();
+        match holds(&folder.name, query) {
+            true if !self.filtered(cx) => true,
+            true => inside.iter().any(|playlist| self.keeps(playlist, "", cx)),
+            false => inside
+                .iter()
+                .any(|playlist| self.keeps(playlist, query, cx)),
         }
     }
 
-    fn filtered(&self, cx: &App) -> bool {
-        self.scope(cx) != PlaylistScope::All || self.downloaded
-    }
-
-    fn playing(&self, row: usize, cx: &App) -> bool {
-        self.playlists(cx).get(row).is_some_and(|playlist| {
-            let origin = Origin::playlist(playlist.id.clone());
-            self.playback.read(cx).playing_from(&origin, cx).is_some()
-        })
-    }
-
-    fn is_loading(&self, cx: &App) -> bool {
-        self.library
-            .read(cx)
-            .waiting(self.shelf, LibraryPart::Playlists, cx)
-    }
-
-    fn pin(&self, row: usize, cx: &App) -> Option<Pin> {
-        self.playlists(cx).get(row)?.pin()
-    }
-
-    fn picking(&self) -> bool {
-        true
-    }
-
-    fn context_menu(&self, rows: &[usize], _visible: &[PlaylistField], cx: &App) -> Option<Menu> {
-        Some(playlist_menu(
-            self.at(*rows.first()?, cx)?,
-            self.playback.clone(),
-            cx,
-        ))
-    }
-
-    fn cell(&self, cell: Cell<PlaylistField>, cx: &mut App) -> AnyElement {
-        let theme = *cx.theme();
-        let muted = theme.muted_foreground;
-
-        let Some(playlist) = self.playlists(cx).get(cell.row) else {
-            return cells::blank(&cell);
-        };
-
-        if cell.field == PlaylistField::Index {
-            return self.index_cell(&cell, playlist, cx);
-        }
-
-        match cell.field {
-            PlaylistField::Cover => cells::artwork(&cell, playlist.cover.clone()),
-            PlaylistField::Name => cells::dim(&cell, playlist.name.clone(), theme.foreground),
-            PlaylistField::Owner => match playlist.owner_id.is_empty() {
-                true => cells::dim(&cell, playlist.owner.clone(), muted),
-                false => cells::link(
-                    &cell,
-                    "playlist-owner",
-                    playlist.owner.clone(),
-                    muted,
-                    Destination::User(playlist.owner_id.clone().into()),
-                ),
-            },
-            PlaylistField::TrackCount => match playlist.track_count == 0 && !playlist.owned {
-                true => cells::blank(&cell),
-                false => cells::dim(&cell, format!("{}", playlist.track_count), muted),
-            },
-            PlaylistField::Modified => cells::dim(&cell, cells::stamp(playlist.modified_at), muted),
-            PlaylistField::Index => cells::blank(&cell),
-        }
-    }
-
-    fn compare(&self, field: PlaylistField, a: usize, b: usize, cx: &App) -> Ordering {
+    /// Orders two playlists, by their index among both shelves' playlists, on a column that
+    /// is not text.
+    fn compare_playlists(&self, field: PlaylistField, a: usize, b: usize, cx: &App) -> Ordering {
         let playlists = self.playlists(cx);
         let text = |index: usize, pick: fn(&Playlist) -> &str| {
             playlists.get(index).map(pick).unwrap_or_default()
@@ -321,10 +214,280 @@ impl TableSource for PlaylistSource {
             PlaylistField::Index | PlaylistField::Cover => a.cmp(&b),
         }
     }
+
+    /// A folder's row: its picture, its name and what it holds, and nothing in the columns
+    /// only a playlist can answer.
+    fn folder_cell(&self, cell: Cell<PlaylistField>, folder: &Folder, cx: &App) -> AnyElement {
+        let theme = *cx.theme();
+        match cell.field {
+            PlaylistField::Cover => {
+                let cover = self.library.read(cx).folder_cover(&folder.id);
+                ArtworkCell::new(&cell, cover)
+                    .fallback(PinKind::Folder.icon())
+                    .into_any_element()
+            }
+            PlaylistField::Name => TextCell::new(&cell, folder.name.clone())
+                .text_color(theme.foreground)
+                .into_any_element(),
+            PlaylistField::Owner => TextCell::new(&cell, holding(folder))
+                .text_color(theme.muted_foreground)
+                .into_any_element(),
+            PlaylistField::Index | PlaylistField::TrackCount | PlaylistField::Modified => {
+                cell.frame().into_any_element()
+            }
+        }
+    }
+
+    /// Every track count the playlists have, in order and without repeats. A playlist that
+    /// reports no tracks is left out, since most providers report zero when they do not know.
+    fn counts(&self, cx: &App) -> Vec<f32> {
+        stops(
+            self.playlists(cx)
+                .iter()
+                .map(|playlist| playlist.track_count as f32),
+        )
+    }
+
+    /// Whether offline mode keeps every playlist to its downloads, which holds only while there
+    /// are no local ones.
+    fn downloads_only(&self, cx: &App) -> bool {
+        Network::downloads_only(Shelf::Streaming, cx)
+            && self
+                .library
+                .read(cx)
+                .state(Shelf::Local)
+                .playlists()
+                .is_empty()
+    }
+}
+
+impl TableSource for PlaylistSource {
+    type Field = PlaylistField;
+
+    fn columns(&self) -> &'static [ColumnSpec<PlaylistField>] {
+        COLUMNS
+    }
+
+    fn rows(&self, cx: &App) -> usize {
+        self.tops(cx).len() + self.playlists(cx).len()
+    }
+
+    /// A playlist inside a folder is listed on that folder's page instead.
+    fn listed(&self, row: usize, cx: &App) -> bool {
+        self.playlist(row, cx).is_none_or(|playlist| {
+            !self
+                .library
+                .read(cx)
+                .outline(Shelf::of(&playlist.id))
+                .is_filed(&playlist.id)
+        })
+    }
+
+    fn leads(&self, row: usize, cx: &App) -> bool {
+        self.folder(row, cx).is_some()
+    }
+
+    fn numbered(&self, row: usize, cx: &App) -> bool {
+        self.folder(row, cx).is_none()
+    }
+
+    fn matches(&self, row: usize, query: &str, cx: &App) -> bool {
+        if let Some(folder) = self.folder(row, cx) {
+            return self.keeps_folder(folder, query, cx);
+        }
+        self.playlist(row, cx)
+            .is_some_and(|playlist| self.keeps(playlist, query, cx))
+    }
+
+    /// Only a name sort orders the folders among themselves, since they have no owner, count or
+    /// date of their own. The table puts them ahead of the playlists through `leads`.
+    fn sort(&self, field: PlaylistField, direction: Sort, rows: &mut [usize], cx: &App) {
+        let listed = self.playlists(cx).len();
+        rows.sort_by_key(|&row| row >= listed);
+        let (playlists, folders) = rows.split_at_mut(rows.partition_point(|&row| row < listed));
+        if field == PlaylistField::Name {
+            let name = |row: &usize| self.folder(*row, cx).map(|folder| folder.name.as_str());
+            sort_folded_by(folders, direction, name);
+        }
+        match field {
+            PlaylistField::Name => {
+                sort_folded(playlists, direction, self.playlists(cx), |p| &p.name)
+            }
+            PlaylistField::Owner => {
+                sort_folded(playlists, direction, self.playlists(cx), |p| &p.owner)
+            }
+            _ => match direction {
+                Sort::Ascending => {
+                    playlists.sort_by(|&a, &b| self.compare_playlists(field, a, b, cx))
+                }
+                Sort::Descending => {
+                    playlists.sort_by(|&a, &b| self.compare_playlists(field, b, a, cx))
+                }
+            },
+        }
+    }
+
+    fn filter_axes(&self, cx: &App) -> Vec<Filter> {
+        let mut axes = Vec::new();
+        let counts = self.counts(cx);
+        if let (Some(first), Some(last)) = (counts.first(), counts.last()) {
+            let bounds = (*first, *last);
+            let value = self.tracks_span.unwrap_or(bounds);
+            axes.push(Filter::Range(
+                RangeAxis {
+                    key: "filter-tracks",
+                    label: t!("filter-tracks"),
+                    bounds,
+                    value,
+                    unit: Unit::Plain,
+                    values: Some(counts),
+                }
+                .clamped(),
+            ));
+        }
+        axes.push(Filter::Flag(FlagAxis {
+            key: "filter-owned",
+            label: t!("filter-owned"),
+            on: self.owned,
+        }));
+        // Offline mode already keeps the shelf to its downloads, so the filter would do nothing.
+        let offered = self.downloaded || !Sonora::global(cx).downloads.read(cx).is_empty();
+        if offered && !self.downloads_only(cx) {
+            axes.push(Filter::Flag(FlagAxis {
+                key: "filter-downloaded",
+                label: t!("filter-downloaded"),
+                on: self.downloaded,
+            }));
+        }
+        axes.extend(self.reach.axes(self.playlists(cx).mixed()));
+        axes
+    }
+
+    fn filter(&mut self, change: FilterChange, _cx: &App) -> bool {
+        if self.reach.filter(&change) {
+            return true;
+        }
+        match change {
+            FilterChange::Range("filter-tracks", value) => {
+                self.tracks_span = Some(value);
+                true
+            }
+            FilterChange::Flag("filter-owned", value) => {
+                self.owned = value;
+                true
+            }
+            FilterChange::Flag("filter-downloaded", value) => {
+                self.downloaded = value;
+                true
+            }
+            FilterChange::Reset => {
+                self.owned = false;
+                self.tracks_span = None;
+                self.downloaded = false;
+                self.reach = Reach::default();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn filtered(&self, _cx: &App) -> bool {
+        self.owned || self.tracks_span.is_some() || self.downloaded || self.reach.active()
+    }
+
+    fn playing(&self, row: usize, cx: &App) -> bool {
+        self.playlist(row, cx).is_some_and(|playlist| {
+            let origin = Origin::playlist(playlist.id.clone());
+            self.playback.read(cx).playing_from(&origin, cx).is_some()
+        })
+    }
+
+    fn is_loading(&self, cx: &App) -> bool {
+        blend::waiting(self.library.read(cx), LibraryPart::Playlists, cx)
+    }
+
+    fn pin(&self, row: usize, cx: &App) -> Option<Pin> {
+        match self.folder(row, cx) {
+            Some(folder) => Some(folder_pin(folder, cx)),
+            None => self.playlist(row, cx)?.pin(),
+        }
+    }
+
+    fn picking(&self) -> bool {
+        true
+    }
+
+    fn context_menu(&self, rows: &[usize], _visible: &[PlaylistField], cx: &App) -> Option<Menu> {
+        let row = *rows.first()?;
+        let item = match self.folder(row, cx) {
+            Some(folder) => Item::Folder(folder_pin(folder, cx)),
+            None => Item::Playlist(self.at(row, cx)?),
+        };
+        Some(item.menu(&self.menu, self.playback.clone(), false, cx))
+    }
+
+    fn context_menu_will_open(&self, _rows: &[usize], cx: &App) {
+        self.menu.reset(cx);
+    }
+
+    fn cell(&self, cell: Cell<PlaylistField>, cx: &mut App) -> AnyElement {
+        let theme = *cx.theme();
+        let muted = theme.muted_foreground;
+
+        if let Some(folder) = self.folder(cell.row, cx) {
+            return self.folder_cell(cell, folder, cx);
+        }
+        let Some(playlist) = self.playlist(cell.row, cx) else {
+            return cell.frame().into_any_element();
+        };
+
+        if cell.field == PlaylistField::Index {
+            return IndexCell::new(&cell)
+                .origin(
+                    Origin::playlist(playlist.id.clone()).named(playlist.name.clone()),
+                    &self.playback,
+                    cx,
+                )
+                .into_any_element();
+        }
+
+        match cell.field {
+            PlaylistField::Cover => {
+                ArtworkCell::new(&cell, playlist.cover.clone()).into_any_element()
+            }
+            PlaylistField::Name => TextCell::new(&cell, playlist.name.clone())
+                .text_color(theme.foreground)
+                .local(self.marks_local(cx) && Shelf::of(&playlist.id).local())
+                .into_any_element(),
+            PlaylistField::Owner => match playlist.owner_id.is_empty() {
+                true => TextCell::new(&cell, playlist.owner.clone())
+                    .text_color(muted)
+                    .into_any_element(),
+                false => LinkCell::new(
+                    &cell,
+                    "playlist-owner",
+                    playlist.owner.clone(),
+                    cells::account(playlist.owner_id.clone(), Shelf::of(&playlist.id), cx),
+                )
+                .text_color(muted)
+                .into_any_element(),
+            },
+            PlaylistField::TrackCount => match playlist.track_count == 0 && !playlist.owned {
+                true => cell.frame().into_any_element(),
+                false => TextCell::new(&cell, format!("{}", playlist.track_count))
+                    .text_color(muted)
+                    .into_any_element(),
+            },
+            PlaylistField::Modified => TextCell::new(&cell, format::stamp(playlist.modified_at))
+                .text_color(muted)
+                .into_any_element(),
+            PlaylistField::Index => cell.frame().into_any_element(),
+        }
+    }
 }
 
 /// Whether a playlist was downloaded whole, or is on its way.
-fn downloaded(id: &str, cx: &App) -> bool {
+fn downloaded(id: &ItemId, cx: &App) -> bool {
     Sonora::global(cx)
         .downloads
         .read(cx)

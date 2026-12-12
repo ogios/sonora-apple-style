@@ -38,6 +38,7 @@ use crate::{
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder, window::with_element_arena,
 };
+use gpui_util::collections::FxHasher;
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
@@ -49,7 +50,7 @@ use std::{
 /// Elements form a tree and are laid out according to web-based layout rules, as implemented by Taffy.
 /// You can create custom elements by implementing this trait, see the module-level documentation
 /// for more details.
-pub trait Element: 'static + IntoElement {
+pub trait Element: 'static + Sized {
     /// The type of state returned from [`Element::request_layout`]. A mutable reference to this state is subsequently
     /// provided to [`Element::prepaint`] and [`Element::paint`].
     type RequestLayoutState: 'static;
@@ -109,7 +110,7 @@ pub trait Element: 'static + IntoElement {
     ///
     /// Note: inclusion in accessibility tree requires non-`None` [`id`][Element::id].
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn a11y_role(&self) -> Option<accesskit::Role> {
         None
     }
@@ -117,7 +118,7 @@ pub trait Element: 'static + IntoElement {
     /// Write accessibility properties to the given node.
     /// Called only when `a11y_role()` returns `Some`.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn write_a11y_info(&self, _node: &mut accesskit::Node) {}
 
     /// Add synthetic child nodes to an [`Element`] that has an
@@ -127,7 +128,7 @@ pub trait Element: 'static + IntoElement {
     /// correspond to any GPUI element. For example, a custom text field element
     /// may want to inject synthetic child nodes for the text content.
     ///
-    /// See [Synthetic children](crate::_accessibility#synthetic-children) in
+    /// See [Synthetic children](https://gpui.rs/docs/app/accessibility/#synthetic-children) in
     /// the accessibility guide for more detail.
     fn a11y_synthetic_children(
         &mut self,
@@ -138,7 +139,15 @@ pub trait Element: 'static + IntoElement {
 
     /// Convert this element into a dynamically-typed [`AnyElement`].
     fn into_any(self) -> AnyElement {
-        AnyElement::new(self)
+        AnyElement::new_please_call_into_any_to_avoid_double_box(self)
+    }
+}
+
+impl<T: Element> IntoElement for T {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -219,39 +228,50 @@ pub trait ParentElement {
 #[derive(Clone, Debug)]
 pub struct GlobalElementId {
     ids: Arc<[ElementId]>,
-    hash: u64,
+    hash: PathHash,
 }
 
-/// The hash of an empty id path; every path hash is folded from it with
-/// [`extend_path_hash`], one id at a time, so the window can keep the hash
-/// of each prefix of its id stack and never re-hash a path.
-pub(crate) const EMPTY_PATH_HASH: u64 = 0;
+/// The hash of an element id path. Every path hash is folded from [`PathHash::EMPTY`] with
+/// [`PathHash::extend`], one id at a time, so the window can keep the hash of each prefix
+/// of its id stack and never re-hash a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PathHash(u64);
 
-/// The hash of the path `prefix` + `id`, given the hash of `prefix`.
-pub(crate) fn extend_path_hash(prefix: u64, id: &ElementId) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = collections::FxHasher::with_seed(prefix as usize);
-    id.hash(&mut hasher);
-    hasher.finish()
+impl PathHash {
+    /// The hash of an empty id path.
+    pub(crate) const EMPTY: Self = Self(0);
+
+    /// The hash of this path with `id` appended.
+    pub(crate) fn extend(self, id: &ElementId) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = FxHasher::with_seed(self.0 as usize);
+        id.hash(&mut hasher);
+        Self(hasher.finish())
+    }
 }
 
 impl GlobalElementId {
     pub(crate) fn new(ids: &[ElementId]) -> Self {
-        let hash = ids.iter().fold(EMPTY_PATH_HASH, extend_path_hash);
+        let hash = ids.iter().fold(PathHash::EMPTY, PathHash::extend);
         Self::with_hash(ids, hash)
     }
 
     /// `ids` with its hash already known, as the window's id stack keeps it.
-    pub(crate) fn with_hash(ids: &[ElementId], hash: u64) -> Self {
-        debug_assert_eq!(hash, ids.iter().fold(EMPTY_PATH_HASH, extend_path_hash));
+    pub(crate) fn with_hash(ids: &[ElementId], hash: PathHash) -> Self {
+        debug_assert_eq!(hash, ids.iter().fold(PathHash::EMPTY, PathHash::extend));
         Self {
             ids: Arc::from(ids),
             hash,
         }
     }
 
+    /// Whether another clone of this id is still alive.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.ids) > 1
+    }
+
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
-        accesskit::NodeId(self.hash)
+        accesskit::NodeId(self.hash.0)
     }
 }
 
@@ -279,7 +299,7 @@ impl Eq for GlobalElementId {}
 
 impl std::hash::Hash for GlobalElementId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
+        state.write_u64(self.hash.0);
     }
 }
 
@@ -341,6 +361,8 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         bounds: Bounds<Pixels>,
+        /// Whether an animation moved an edge of `bounds` off the grid this frame.
+        gliding: bool,
         request_layout: RequestLayoutState,
         prepaint: PrepaintState,
     },
@@ -424,22 +446,20 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let bounds = window.layout_bounds(layout_id);
+                let gliding = window.layout_gliding(layout_id);
                 let mut pushed_a11y_node = false;
                 if window.a11y.is_active() {
                     if let Some(global_id) = global_id.as_ref() {
                         if let Some(role) = self.element.a11y_role() {
                             let node_id = global_id.accesskit_node_id();
                             let mut node = accesskit::Node::new(role);
-                            let scale = window.scale_factor();
-                            node.set_bounds(accesskit::Rect {
-                                x0: (bounds.origin.x.0 * scale) as f64,
-                                y0: (bounds.origin.y.0 * scale) as f64,
-                                x1: ((bounds.origin.x.0 + bounds.size.width.0) * scale) as f64,
-                                y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
-                            });
+                            node.set_bounds(crate::window::a11y::device_rect(
+                                bounds,
+                                window.scale_factor(),
+                            ));
                             self.element.write_a11y_info(&mut node);
                             window.a11y.node_bounds.insert(node_id, bounds);
-                            pushed_a11y_node = window.a11y.nodes.push(node_id, node);
+                            pushed_a11y_node = window.a11y.nodes.push(node_id, node, Some(bounds));
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -508,6 +528,7 @@ impl<E: Element> Drawable<E> {
                     global_id,
                     inspector_id,
                     bounds,
+                    gliding,
                     request_layout,
                     prepaint,
                 };
@@ -527,9 +548,9 @@ impl<E: Element> Drawable<E> {
                 global_id,
                 inspector_id,
                 bounds,
+                gliding,
                 mut request_layout,
                 mut prepaint,
-                ..
             } => {
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
@@ -537,15 +558,17 @@ impl<E: Element> Drawable<E> {
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);
-                self.element.paint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    &mut prepaint,
-                    window,
-                    cx,
-                );
+                window.with_gliding(gliding, bounds.origin, |window| {
+                    self.element.paint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        &mut prepaint,
+                        window,
+                        cx,
+                    )
+                });
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -650,7 +673,12 @@ where
 pub struct AnyElement(ArenaBox<dyn ElementObject>);
 
 impl AnyElement {
-    pub(crate) fn new<E>(element: E) -> Self
+    /// Boxes `element` into an `AnyElement`, erasing its concrete type.
+    ///
+    /// This always allocates and always adds a level of boxing, even when `element` is
+    /// already an [`AnyElement`], which would nest one `AnyElement` inside another. Call
+    /// [`Element::into_any`] instead; it skips the wrapper for `AnyElement` itself.
+    fn new_please_call_into_any_to_avoid_double_box<E>(element: E) -> Self
     where
         E: 'static + Element,
         E::RequestLayoutState: Any,
@@ -772,30 +800,14 @@ impl Element for AnyElement {
     ) {
         self.paint(window, cx);
     }
-}
 
-impl IntoElement for AnyElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-
-    fn into_any_element(self) -> AnyElement {
+    fn into_any(self) -> AnyElement {
         self
     }
 }
 
 /// The empty element, which renders nothing.
 pub struct Empty;
-
-impl IntoElement for Empty {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
 
 impl Element for Empty {
     type RequestLayoutState = ();
@@ -856,7 +868,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.element_id_stack.global_id()
+    window.current_global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -886,7 +898,7 @@ mod global_element_id_tests {
     }
 
     fn fx_hash(value: &impl Hash) -> u64 {
-        let mut hasher = collections::FxHasher::default();
+        let mut hasher = FxHasher::default();
         value.hash(&mut hasher);
         hasher.finish()
     }
@@ -946,7 +958,7 @@ mod global_element_id_tests {
         for (items, depth) in [(500, 4), (500, 12), (2000, 12)] {
             let window = cx.add_window(move |_, _| DeepStatefulTree { items, depth });
             let window = crate::AnyWindowHandle::from(window);
-            let mut frame = |cx: &mut crate::TestAppContext| {
+            let frame = |cx: &mut crate::TestAppContext| {
                 cx.update_window(window, |_, window, cx| {
                     window.refresh();
                     let started = std::time::Instant::now();
@@ -990,7 +1002,7 @@ mod global_element_id_tests {
         let cached = started.elapsed();
         let started = std::time::Instant::now();
         for _ in 0..n {
-            acc ^= GlobalElementId::new(std::hint::black_box(&ids)).hash;
+            acc ^= GlobalElementId::new(std::hint::black_box(&ids)).hash.0;
         }
         let build = started.elapsed();
         eprintln!(

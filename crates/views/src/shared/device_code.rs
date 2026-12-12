@@ -1,8 +1,9 @@
 use gpui::prelude::*;
-use gpui::{App, ClipboardItem, FontWeight, SharedString, div};
-use state::{Outcome, Toasts};
+use gpui::{App, FontWeight, SharedString, div};
 use ui::ActiveTheme as _;
-use ui::{Button, Text};
+use ui::{Button, Label, Text};
+
+use crate::shared::copy_text;
 
 /// The code a device sign-in asks the listener to type on the provider's site, centred in
 /// whatever holds it, with a button that copies it and says so in a toast. The login screen
@@ -16,19 +17,17 @@ pub(crate) fn device_code(code: String, cx: &App) -> impl IntoElement {
         .gap_2()
         .w_full()
         .child(
-            div()
+            Label::new(SharedString::from(code.clone()))
+                .spoken("device-code")
                 .text_size(theme.text(Text::Title))
-                .font_weight(FontWeight::BOLD)
-                .child(SharedString::from(code.clone())),
+                .font_weight(FontWeight::BOLD),
         )
         .child(
             Button::new("copy-code")
                 .icon("icons/copy.svg")
+                .tooltip("common-copy")
                 .ghost()
                 .small()
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                    Toasts::show(Outcome::Done, "toast-code-copied", cx);
-                }),
+                .on_click(move |_, _, cx| copy_text(code.clone(), "toast-code-copied", cx)),
         )
 }

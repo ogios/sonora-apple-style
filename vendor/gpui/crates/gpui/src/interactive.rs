@@ -1,6 +1,6 @@
 use crate::{
-    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
-    Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
+    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, px, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -517,31 +517,52 @@ impl MouseMoveEvent {
     }
 }
 
-/// A mouse wheel event from the platform.
+/// One step of scrolling from a mouse wheel, trackpad, or touch pan.
 #[derive(Clone, Debug, Default)]
-pub struct ScrollWheelEvent {
-    /// The position of the mouse on the window.
+pub struct ScrollEvent {
+    /// The position the scroll targets. For touch pans this is where the pan
+    /// started, so the whole gesture stays with the container it began on.
     pub position: Point<Pixels>,
 
-    /// The change in scroll wheel position for this event.
+    /// The change in scroll position for this event.
     pub delta: ScrollDelta,
 
-    /// The modifiers that were held down when the mouse was moved.
+    /// The modifiers that were held down when the scroll happened.
     pub modifiers: Modifiers,
 
-    /// The phase of the touch event.
+    /// The phase of the scroll gesture.
     pub touch_phase: TouchPhase,
+
+    /// The kind of input that produced this scroll.
+    pub source: ScrollSource,
 }
 
-impl Sealed for ScrollWheelEvent {}
-impl InputEvent for ScrollWheelEvent {
+/// The former name of [`ScrollEvent`].
+#[deprecated(note = "renamed to `ScrollEvent`")]
+pub type ScrollWheelEvent = ScrollEvent;
+
+/// The kind of input that produced a [`ScrollEvent`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollSource {
+    /// A scroll the platform reported from a pointing device, such as a mouse
+    /// wheel or a trackpad. [`ScrollDelta::precise`] tells continuous devices
+    /// apart from wheel notches.
+    #[default]
+    Pointer,
+    /// A pan of a finger on a touchscreen, recognized by GPUI, including the
+    /// momentum GPUI synthesizes after the finger lifts.
+    Touch,
+}
+
+impl Sealed for ScrollEvent {}
+impl InputEvent for ScrollEvent {
     fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::ScrollWheel(self)
+        PlatformInput::Scroll(self)
     }
 }
-impl MouseEvent for ScrollWheelEvent {}
+impl MouseEvent for ScrollEvent {}
 
-impl Deref for ScrollWheelEvent {
+impl Deref for ScrollEvent {
     type Target = Modifiers;
 
     fn deref(&self) -> &Self::Target {
@@ -549,7 +570,7 @@ impl Deref for ScrollWheelEvent {
     }
 }
 
-/// The scroll delta for a scroll wheel event.
+/// The scroll delta for a [`ScrollEvent`].
 #[derive(Clone, Copy, Debug)]
 pub enum ScrollDelta {
     /// An exact scroll delta in pixels.
@@ -621,43 +642,31 @@ impl ScrollDelta {
     /// Combines two scroll deltas into one.
     /// If the signs of the deltas are the same (both positive or both negative),
     /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// (other) is used, effectively overriding the first delta. A zero component
+    /// has no direction, so it never overrides the other delta.
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
-            (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Pixels(point(x, y))
-            }
+            (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => ScrollDelta::Pixels(point(
+                px(coalesce_axis(a.x.as_f32(), b.x.as_f32())),
+                px(coalesce_axis(a.y.as_f32(), b.y.as_f32())),
+            )),
 
             (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Lines(point(x, y))
+                ScrollDelta::Lines(point(coalesce_axis(a.x, b.x), coalesce_axis(a.y, b.y)))
             }
 
             _ => other,
         }
+    }
+}
+
+// `f32::signum` treats signed zeros as directions, but a zero component means no
+// motion and must not discard the delta accumulated on that axis.
+fn coalesce_axis(accumulated: f32, incoming: f32) -> f32 {
+    if accumulated == 0.0 || incoming == 0.0 || accumulated.signum() == incoming.signum() {
+        accumulated + incoming
+    } else {
+        incoming
     }
 }
 
@@ -785,14 +794,17 @@ pub enum PlatformInput {
     MouseMove(MouseMoveEvent),
     /// The mouse exited the window.
     MouseExited(MouseExitEvent),
-    /// The scroll wheel was used.
-    ScrollWheel(ScrollWheelEvent),
+    /// A mouse wheel or trackpad scrolled. Touch pans reach the window as
+    /// [`PlatformInput::Touch`] and are recognized into scrolls by GPUI.
+    Scroll(ScrollEvent),
     /// A pinch gesture was performed.
     Pinch(PinchEvent),
     /// A long-press gesture recognized from touch input.
     LongPress(LongPressEvent),
     /// A direct touch drag claimed by an element.
     TouchDrag(TouchDragEvent),
+    /// A back-navigation gesture recognized by the platform.
+    BackGesture(BackGestureEvent),
     /// Files were dragged and dropped onto the window.
     FileDrop(FileDropEvent),
     /// A raw touch event on a touch screen.
@@ -810,10 +822,11 @@ impl PlatformInput {
             PlatformInput::MouseMove(event) => Some(event),
             PlatformInput::MousePressure(event) => Some(event),
             PlatformInput::MouseExited(event) => Some(event),
-            PlatformInput::ScrollWheel(event) => Some(event),
+            PlatformInput::Scroll(event) => Some(event),
             PlatformInput::Pinch(event) => Some(event),
             PlatformInput::LongPress(event) => Some(event),
             PlatformInput::TouchDrag(event) => Some(event),
+            PlatformInput::BackGesture(event) => Some(event),
             PlatformInput::FileDrop(event) => Some(event),
             PlatformInput::Touch(_) => None,
         }
@@ -829,10 +842,11 @@ impl PlatformInput {
             PlatformInput::MouseMove(_) => None,
             PlatformInput::MousePressure(_) => None,
             PlatformInput::MouseExited(_) => None,
-            PlatformInput::ScrollWheel(_) => None,
+            PlatformInput::Scroll(_) => None,
             PlatformInput::Pinch(_) => None,
             PlatformInput::LongPress(_) => None,
             PlatformInput::TouchDrag(_) => None,
+            PlatformInput::BackGesture(_) => None,
             PlatformInput::FileDrop(_) => None,
             PlatformInput::Touch(_) => None,
         }
@@ -850,10 +864,11 @@ impl PlatformInput {
             PlatformInput::MousePressure(_) => "mouse_pressure",
             PlatformInput::MouseMove(_) => "mouse_move",
             PlatformInput::MouseExited(_) => "mouse_exited",
-            PlatformInput::ScrollWheel(_) => "scroll_wheel",
+            PlatformInput::Scroll(_) => "scroll",
             PlatformInput::Pinch(_) => "pinch",
             PlatformInput::LongPress(_) => "long_press",
             PlatformInput::TouchDrag(_) => "touch_drag",
+            PlatformInput::BackGesture(_) => "back_gesture",
             PlatformInput::FileDrop(_) => "file_drop",
             PlatformInput::Touch(_) => "touch",
         }
@@ -873,7 +888,8 @@ mod test {
 
     use crate::{
         self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, TestAppContext, Window, div,
+        KeyBinding, Keystroke, Modifiers, ParentElement, Render, ScrollDelta, TestAppContext,
+        Window, div, point, px,
     };
 
     struct TestView {
@@ -906,10 +922,39 @@ mod test {
         }
     }
 
+    #[test]
+    fn test_scroll_delta_coalesce_zero_component_has_no_direction() {
+        let line_height = px(1.);
+        let down = ScrollDelta::Lines(point(0., -3.));
+        let right = ScrollDelta::Lines(point(1., 0.));
+        assert_eq!(
+            down.coalesce(right).pixel_delta(line_height),
+            point(px(1.), px(-3.))
+        );
+
+        let up = ScrollDelta::Pixels(point(px(-0.), px(30.)));
+        let left = ScrollDelta::Pixels(point(px(-20.), px(-0.)));
+        assert_eq!(
+            up.coalesce(left).pixel_delta(line_height),
+            point(px(-20.), px(30.))
+        );
+
+        assert_eq!(
+            down.coalesce(down).pixel_delta(line_height),
+            point(px(0.), px(-6.))
+        );
+
+        let up = ScrollDelta::Lines(point(0., 3.));
+        assert_eq!(
+            down.coalesce(up).pixel_delta(line_height),
+            point(px(0.), px(3.))
+        );
+    }
+
     #[gpui::test]
     fn test_on_events(cx: &mut TestAppContext) {
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
+            cx.open_window_sync(Default::default(), |_, cx| {
                 cx.new(|cx| TestView {
                     saw_key_down: false,
                     saw_action: false,

@@ -1,9 +1,10 @@
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, ElementId, Interactivity, Stateful, StyleRefinement, Window, div, px,
+    App, ClickEvent, Div, ElementId, Hsla, Interactivity, SharedString, Stateful, StyleRefinement,
+    Window, div, px,
 };
 
-use crate::motion::{Motion, Motioned as _, Movement};
+use crate::motion::{Glowing as _, Motion, Motioned as _, Movement, glow_fill};
 use crate::theme::ActiveTheme as _;
 
 const SCALE: f32 = 0.85;
@@ -19,6 +20,7 @@ pub struct Switch {
     base: Stateful<Div>,
     checked: bool,
     disabled: bool,
+    name: Option<SharedString>,
     on_click: Option<Click>,
 }
 
@@ -32,8 +34,16 @@ impl Switch {
             id,
             checked,
             disabled: false,
+            name: None,
             on_click: None,
         }
+    }
+
+    /// Names the switch for screen readers. It draws no text of its own, so a switch without a
+    /// name is announced as nothing but its state.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -69,6 +79,7 @@ impl RenderOnce for Switch {
             mut base,
             checked,
             disabled,
+            name,
             on_click,
         } = self;
         let theme = *cx.theme();
@@ -103,11 +114,18 @@ impl RenderOnce for Switch {
             false => (theme.primary_foreground, theme.muted_foreground),
         };
 
-        let movement = window.use_keyed_state((id, "movement"), cx, |_, _| Movement::new(checked));
+        let movement =
+            window.use_keyed_state((id.clone(), "movement"), cx, |_, _| Movement::new(checked));
         let animates = movement.update(cx, |movement, _| movement.turning(checked));
         let knob = div().size(thumb).flex_none().rounded(thumb / 2.);
 
         let mut switch = base
+            // The role sits on the inner div because the animation wrapper
+            // around it never forwards one, while the real tree still nests
+            // this node during prepaint.
+            .role(gpui::accesskit::Role::Switch)
+            .aria_toggled(gpui::accesskit::Toggled::from(checked))
+            .when_some(name, |this, name| this.aria_label(name))
             .flex()
             .flex_none()
             .items_center()
@@ -142,27 +160,30 @@ impl RenderOnce for Switch {
             switch = switch.on_click(handler);
         }
 
+        let (switch, level) = match disabled {
+            true => (switch, 0.),
+            false => switch.glow_level(&id, false, 1., window, cx),
+        };
+        // The track under the pointer, on its way between its own colour and the hover.
+        let lit =
+            move |rest: Hsla, hover: Hsla| glow_fill(Some(rest), hover, level).unwrap_or(rest);
+
         match animates {
             true => switch
                 .motion(
                     ("track", usize::from(checked)),
                     Motion::Control,
                     move |track, t| {
-                        let hover = crate::motion::mix(hover_was, hover_is, t);
                         track
-                            .bg(crate::motion::mix(track_was, track_is, t))
+                            .bg(lit(
+                                crate::motion::mix(track_was, track_is, t),
+                                crate::motion::mix(hover_was, hover_is, t),
+                            ))
                             .border_color(crate::motion::mix(edge_was, edge_is, t))
-                            .when(!disabled, move |this| {
-                                this.hover(move |style| style.bg(hover))
-                            })
                     },
                 )
                 .into_any_element(),
-            false => switch
-                .when(!disabled, move |this| {
-                    this.hover(move |style| style.bg(hover_is))
-                })
-                .into_any_element(),
+            false => switch.bg(lit(background, hover_is)).into_any_element(),
         }
     }
 }

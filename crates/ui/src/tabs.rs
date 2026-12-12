@@ -1,16 +1,17 @@
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Background, Div, ElementId, Hsla, Pixels, ScrollHandle, ScrollWheelEvent,
-    Stateful, StyleRefinement, Window, div, linear_color_stop, linear_gradient, px,
+    AnyElement, App, Background, Div, ElementId, Hsla, Pixels, ScrollEvent, ScrollHandle,
+    SharedString, Stateful, StyleRefinement, Window, div, ease_in_out, linear_color_stop,
+    linear_gradient, px,
 };
 
 use crate::button::Button;
-use crate::glass::{blurring, glass, liquid, liquid_control};
+use crate::glass::{Glass as _, blurring};
 use crate::glide::Glide;
-use crate::lens::{Corner, Lens, Mark, mark};
 use crate::motion::{Motion, Motioned as _, animates};
 use crate::theme::ActiveTheme as _;
 
@@ -33,8 +34,10 @@ const HUSH: Motion = Motion::Base;
 pub struct Tabs {
     base: Div,
     items: Vec<AnyElement>,
-    row: Option<Pixels>,
 }
+
+/// What a segmented control does with the option picked in it.
+type Pick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
 
 /// A row of segment buttons in one pill. The bar is as wide as its items until the caller
 /// gives it a `max_w`, where it stops and scrolls the items sideways instead, so it takes
@@ -52,9 +55,9 @@ pub struct Tabs {
 pub struct TabBar {
     base: Div,
     id: ElementId,
+    name: Option<SharedString>,
     items: Vec<Button>,
     blurred: bool,
-    multi_select: bool,
     reveal: Option<usize>,
 }
 
@@ -64,11 +67,44 @@ impl TabBar {
         Self {
             base: div(),
             id: id.into(),
+            name: None,
             items: Vec::new(),
             blurred: false,
-            multi_select: false,
             reveal: None,
         }
+    }
+
+    /// A choice between a few options as one segmented control, each option a small segment
+    /// with its label and the `chosen` one lit. `pick` hears the option a click lands on.
+    #[track_caller]
+    pub fn segmented<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        options: impl IntoIterator<Item = (T, SharedString)>,
+        chosen: T,
+        pick: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let pick: Pick<T> = Rc::new(pick);
+        let items = options
+            .into_iter()
+            .enumerate()
+            .map(|(index, (option, label))| {
+                let pick = pick.clone();
+                Button::new((id, index))
+                    .label(label)
+                    .small()
+                    .ghost()
+                    .selected(option == chosen)
+                    .on_click(move |_, window, cx| pick(&option, window, cx))
+            })
+            .collect::<Vec<_>>();
+        Self::new(id).items(items)
+    }
+
+    /// Names the bar for screen readers, which read it on entering the bar before the option
+    /// in focus.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     pub fn items(mut self, items: impl IntoIterator<Item = Button>) -> Self {
@@ -78,13 +114,6 @@ impl TabBar {
 
     pub fn blurred(mut self) -> Self {
         self.blurred = true;
-        self
-    }
-
-    /// Keeps each selected item's own highlight for choices that can be toggled independently,
-    /// instead of sliding one shared lens between mutually exclusive tabs.
-    pub fn multi_select(mut self) -> Self {
-        self.multi_select = true;
         self
     }
 
@@ -120,15 +149,6 @@ enum Wash {
 struct Edge {
     shown: bool,
     leaving: Option<Instant>,
-}
-
-/// The lens a Liquid Glass bar slides under its chosen tab, and where the tab and the row sat on
-/// the last frame.
-#[derive(Default)]
-struct TabLens {
-    lens: Lens,
-    entry: Mark,
-    frame: Mark,
 }
 
 /// The sideways scroll of a bar too wide for its room: the handle gpui moves, and the glide
@@ -218,16 +238,13 @@ impl RenderOnce for TabBar {
         let Self {
             mut base,
             id,
+            name,
             items,
             blurred,
-            multi_select,
             reveal,
         } = self;
         let theme = *cx.theme();
-        // Under Liquid Glass the bar is a capsule of glass with capsule tabs, and the chosen
-        // tab wears the glass pill. A see-through bar paints no flat fade at a capped edge.
-        let liquid = liquid(cx);
-        let glassy = (blurred || liquid) && blurring(cx);
+        let glassy = blurred && blurring(cx);
         let rem = window.rem_size();
         let overrides = std::mem::take(base.style());
         // Caller styles win over the bar defaults below, so the rounding the
@@ -242,14 +259,6 @@ impl RenderOnce for TabBar {
             .max(px(0.));
         // Concentric corners: the items sit one padding inside the bar.
         let radius = (rounding - rem * PAD).max(px(0.));
-        // Under Liquid Glass the bar is a capsule unless the caller rounds it, and the chosen
-        // tab's lens and every tab's hover match it: capsules in a capsule, concentric rounded
-        // rectangles in a rounded rectangle.
-        let squared = liquid && overrides.corner_radii.top_left.is_some();
-        let corner = match squared {
-            true => Corner::Fixed(radius),
-            false => Corner::Capsule,
-        };
         let capped = overrides.max_size.width.is_some();
         let moving = animates(cx);
         let rails = capped.then(|| {
@@ -281,28 +290,10 @@ impl RenderOnce for TabBar {
             }
         });
 
-        // Under Liquid Glass the chosen tab wears no pill of its own: one glass lens slides
-        // under the row from tab to tab, stretching toward the new one as it goes.
-        let lens = (liquid && moving && !multi_select)
-            .then(|| window.use_keyed_state((id.clone(), "lens"), cx, |_, _| TabLens::default()));
-        let chosen = items.iter().any(Button::is_selected);
-        let drawn = lens.as_ref().and_then(|lens| {
-            lens.update(cx, |lens, cx| {
-                if !chosen {
-                    lens.entry.clear();
-                }
-                lens.lens.follow(&lens.entry, &lens.frame);
-                lens.lens.corner(corner);
-                lens.lens.render(window, cx)
-            })
-        });
-        let marks = lens.map(|lens| {
-            let lens = lens.read(cx);
-            (lens.entry.clone(), lens.frame.clone())
-        });
         let row = div()
             .id(id)
-            .relative()
+            .role(gpui::accesskit::Role::TabList)
+            .when_some(name, |row, name| row.aria_label(name))
             .flex()
             .items_center()
             .gap_1()
@@ -312,7 +303,7 @@ impl RenderOnce for TabBar {
                 // wheel whichever way it was turned, which is what a row of tabs wants.
                 row.overflow_x_scroll()
                     .track_scroll(&rails.scroll)
-                    .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+                    .on_scroll(move |event: &ScrollEvent, window, cx| {
                         // gpui has already moved the row by the time this runs, so a row with
                         // nowhere to go is the one case where the page behind still gets the
                         // wheel. Anywhere else the bar keeps it.
@@ -326,26 +317,16 @@ impl RenderOnce for TabBar {
                         cx.stop_propagation();
                     })
             })
-            .when_some(marks.clone(), |row, (_, frame)| row.child(mark(&frame)))
-            .children(drawn)
-            .children(items.into_iter().map(|item| {
-                match (&marks, liquid, item.is_selected()) {
-                    (Some((entry, _)), _, true) => div()
-                        .relative()
+            .children({
+                let count = items.len();
+                items.into_iter().enumerate().map(move |(index, item)| {
+                    item.tab()
+                        .aria_position_in_set(index + 1)
+                        .aria_size_of_set(count)
                         .flex_shrink_0()
-                        .child(
-                            item.selected(false)
-                                .when(squared, |item| item.rounded(radius)),
-                        )
-                        .child(mark(entry))
-                        .into_any_element(),
-                    (_, true, _) => item
-                        .flex_shrink_0()
-                        .when(squared, |item| item.rounded(radius))
-                        .into_any_element(),
-                    (_, false, _) => item.flex_shrink_0().rounded(radius).into_any_element(),
-                }
-            }));
+                        .rounded(radius)
+                })
+            });
         // A glass bar has no flat fill to paint a fade with: a wash of its own thin fill hides
         // nothing. It fades the tabs themselves instead, and leaves the blur behind them whole.
         let row = match (glassy, rails.as_ref()) {
@@ -372,9 +353,8 @@ impl RenderOnce for TabBar {
             .bg(theme.secondary)
             .border_1()
             .border_color(theme.border)
-            .when(blurred && !liquid, |bar| bar.shadow_sm())
-            .when(glassy && !liquid, |bar| glass(bar, cx))
-            .when(liquid, |bar| liquid_control(bar.rounded_full(), cx))
+            .when(blurred, |bar| bar.shadow_sm())
+            .when(glassy, |bar| bar.glass(cx))
             .child(row)
             .when_some(rails.filter(|_| !glassy), |bar, rails| {
                 bar.children(
@@ -447,11 +427,7 @@ fn masked(row: Stateful<Div>, washes: [Wash; 2]) -> Stateful<Div> {
 fn remaining(since: Instant, span: Duration) -> f32 {
     match span.is_zero() {
         true => 0.,
-        false => {
-            1. - crate::motion::ease_out_cubic(
-                (since.elapsed().as_secs_f32() / span.as_secs_f32()).min(1.),
-            )
-        }
+        false => 1. - ease_in_out((since.elapsed().as_secs_f32() / span.as_secs_f32()).min(1.)),
     }
 }
 
@@ -475,15 +451,7 @@ impl Tabs {
         Self {
             base: div(),
             items: Vec::new(),
-            row: None,
         }
-    }
-
-    /// Stands each tab `height` tall, touching the next with no gap between them, so a roomy
-    /// sidebar has no dead strip between one entry and the next.
-    pub fn rows(mut self, height: Pixels) -> Self {
-        self.row = Some(height);
-        self
     }
 
     pub fn items(mut self, items: impl IntoIterator<Item = impl IntoElement>) -> Self {
@@ -503,13 +471,9 @@ impl Styled for Tabs {
 
 impl RenderOnce for Tabs {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            mut base,
-            items,
-            row,
-        } = self;
+        let Self { mut base, items } = self;
         let theme = cx.theme();
-        let height = row.unwrap_or(theme.metrics.control);
+        let height = theme.metrics.control;
         let middle = height / 2.;
         let border = theme.sidebar_border;
         let overrides = std::mem::take(base.style());
@@ -518,10 +482,7 @@ impl RenderOnce for Tabs {
             .relative()
             .flex()
             .flex_col()
-            .map(|this| match row {
-                Some(_) => this.gap_0(),
-                None => this.gap_1(),
-            })
+            .gap_1()
             .ml(px(INDENT))
             .child(
                 div()

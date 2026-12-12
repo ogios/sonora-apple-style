@@ -1,22 +1,27 @@
 //! The Jam as the app shows it: the question before a shared link is joined, the code a phone
-//! scans to join the one the listener started, and the list of people in the one the listener is
-//! in. All of them are `state::Devices`' to answer; this only draws them.
+//! scans to join the one the listener started, and the faces of the people in a Jam or a Sonora
+//! Session. All of it is `state::Devices`' to answer, and this only draws it.
 
 use gpui::prelude::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Hsla, Pixels, Point, Render,
-    SharedString, Window, div, px, rgb, svg,
+    AnyElement, App, Context, Div, ElementId, Entity, Focusable as _, FontWeight, Hsla, Pixels,
+    Render, SharedString, Window, div, px, rgb, svg,
 };
 use i18n::t;
+use music::Contributor;
 use music::connect::{Jam, JamMember};
-use router::{Destination, navigate};
-use state::{Devices, Outcome, Sonora, Toasts};
+use router::{Destination, Link as _};
+use state::{Devices, Sonora};
 use ui::{
-    ActiveTheme as _, Avatar, Button, Dismiss, FORM_CONTEXT, Input, Menu, MenuItem, Modal, Picker,
-    Popup, Qr, Submit, Text, Theme, snapped,
+    ActiveTheme as _, Avatar, Button, Field, Form, Input, Label, Modal, ModalFocus, Perch, Qr,
+    Text, Theme, Tipped as _, single_line, snapped,
 };
+
+use crate::shared::copy_text;
+use crate::shared::marks::ProviderMark;
+use crate::shared::overlay::Overlay;
 
 /// The side of the Jam's QR code. It does not scale with the theme, since a code has to stay a
 /// size a camera can read.
@@ -41,14 +46,28 @@ const FACE_COLORS: [u32; 8] = [
 /// How much of a placeholder the person glyph fills, and how far darker than the colour it is.
 const GLYPH: f32 = 0.6;
 const GLYPH_SHADE: f32 = 0.45;
+/// How tall a placeholder's initial stands, as a part of the face, and its colour, white on
+/// every face colour whatever the theme is, so a literal like `FACE_COLORS`.
+const INITIAL: f32 = 0.45;
+const INITIAL_COLOR: u32 = 0xffffff;
+/// How wide the face of whoever queued the playing song stands on the cover's corner, as a part
+/// of the cover, how far past the corner it reaches, as a part of the face, and the ring in the
+/// surface's colour that parts it from the cover.
+const STAMP: f32 = 0.5;
+const STAMP_REACH: f32 = 0.2;
+const STAMP_RING: Pixels = px(1.5);
+/// How wide the mark of a member's provider stands on their face's bottom right corner, as a
+/// part of the face, how far past the corner it reaches, as a part of the mark, and how much of
+/// the mark the logo inside it takes.
+const MARK: f32 = 0.5;
+const MARK_REACH: f32 = 0.15;
+const MARK_LOGO: f32 = 0.7;
 
 /// Asks whether to join the Jam a pasted link names. It shows for as long as `Devices` holds an
 /// invite, wherever the listener is in the app, and either answer hands the invite back.
 pub(crate) struct JamInvite {
     devices: Entity<Devices>,
-    focus: FocusHandle,
-    restore: Option<FocusHandle>,
-    shown: bool,
+    focus: ModalFocus,
 }
 
 impl JamInvite {
@@ -57,27 +76,24 @@ impl JamInvite {
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         Self {
             devices,
-            focus: cx.focus_handle(),
-            restore: None,
-            shown: false,
+            focus: ModalFocus::new(cx),
         }
     }
 
     fn decline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release(window, cx);
+        self.focus.release(window, cx);
         self.devices.update(cx, |devices, cx| devices.dismiss(cx));
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release(window, cx);
+        self.focus.release(window, cx);
         self.devices.update(cx, |devices, cx| devices.accept(cx));
     }
+}
 
-    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.restore.take() {
-            window.focus(&focus, cx);
-        }
-        self.shown = false;
+impl Overlay for JamInvite {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.devices.read(cx).invite().is_some()
     }
 }
 
@@ -90,54 +106,35 @@ impl Render for JamInvite {
             )
         });
         let Some((host, count)) = asked else {
-            if self.shown {
-                self.release(window, cx);
-            }
+            self.focus.leave(window, cx);
             return div().into_any_element();
         };
-        if !self.shown {
-            self.restore = window.focused(cx);
-            window.focus(&self.focus, cx);
-            self.shown = true;
-        }
+        self.focus.enter(window, cx);
 
         let title = match host.as_deref() {
             Some(host) => t!("devices-jam-invite-title", host = host),
             None => t!("devices-jam-invite-title-anonymous"),
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .key_context(FORM_CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                cx.stop_propagation();
-                this.decline(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Submit, window, cx| {
-                cx.stop_propagation();
-                this.join(window, cx);
-            }))
-            .child(
-                Modal::new("jam-invite", title)
-                    .when(count > 0, |modal| {
-                        modal.detail(t!("devices-jam-invite-detail", count = count))
-                    })
-                    .action(
-                        Button::new("decline-jam")
-                            .ghost()
-                            .label(t!("common-cancel"))
-                            .on_click(cx.listener(|this, _, window, cx| this.decline(window, cx))),
-                    )
-                    .action(
-                        Button::new("join-jam")
-                            .primary()
-                            .label(t!("devices-jam-invite-join"))
-                            .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
-                    )
-                    .on_dismiss(cx.listener(|this, _, window, cx| this.decline(window, cx))),
+        Modal::new("jam-invite", title)
+            .focus(self.focus.handle())
+            .when(count > 0, |modal| {
+                modal.detail(t!("devices-jam-invite-detail", count = count))
+            })
+            .action(
+                Button::new("decline-jam")
+                    .ghost()
+                    .label(t!("common-cancel"))
+                    .on_click(cx.listener(|this, _, window, cx| this.decline(window, cx))),
             )
+            .action(
+                Button::new("join-jam")
+                    .primary()
+                    .label(t!("devices-jam-invite-join"))
+                    .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
+            )
+            .on_dismiss(cx.listener(|this, _, window, cx| this.decline(window, cx)))
+            .on_submit(cx.listener(|this, _, window, cx| this.join(window, cx)))
             .into_any_element()
     }
 }
@@ -148,9 +145,7 @@ impl Render for JamInvite {
 pub(crate) struct JamJoin {
     devices: Entity<Devices>,
     link: Entity<Input>,
-    focus: FocusHandle,
-    restore: Option<FocusHandle>,
-    shown: bool,
+    focus: ModalFocus,
 }
 
 impl JamJoin {
@@ -162,9 +157,7 @@ impl JamJoin {
         Self {
             devices,
             link,
-            focus: cx.focus_handle(),
-            restore: None,
-            shown: false,
+            focus: ModalFocus::new(cx),
         }
     }
 
@@ -187,97 +180,79 @@ impl JamJoin {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release(window, cx);
+        self.focus.release(window, cx);
+        self.link.update(cx, |input, cx| input.set_text("", cx));
         self.devices
             .update(cx, |devices, cx| devices.show_join(false, cx));
     }
+}
 
-    /// Hands focus back and empties the field for the next time the dialog opens.
-    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.restore.take() {
-            window.focus(&focus, cx);
-        }
-        self.link.update(cx, |input, cx| input.set_text("", cx));
-        self.shown = false;
+impl Overlay for JamJoin {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.devices.read(cx).join_shown()
     }
 }
 
 impl Render for JamJoin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.devices.read(cx).join_shown() {
-            if self.shown {
-                self.release(window, cx);
+            if self.focus.leave(window, cx) {
+                let link = self.link.clone();
+                window.defer(cx, move |_, cx| {
+                    link.update(cx, |input, cx| input.set_text("", cx))
+                });
             }
             return div().into_any_element();
         }
-        if !self.shown {
-            self.restore = window.focused(cx);
-            self.link.update(cx, |input, cx| input.focus(window, cx));
-            self.shown = true;
-        }
+        let target = self.link.read(cx).focus_handle(cx);
+        self.focus.enter_with(&target, window, cx);
 
         let theme = *cx.theme();
         let ready = self.wanted(cx).is_some();
         let link = self.link.clone();
 
-        div()
-            .absolute()
-            .inset_0()
-            .key_context(FORM_CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                cx.stop_propagation();
-                this.close(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Submit, window, cx| {
-                cx.stop_propagation();
-                this.join(window, cx);
-            }))
+        Modal::new("jam-join", t!("devices-jam-join-title"))
+            .focus(self.focus.handle())
+            .w(theme.metrics.cover * JOIN_WIDTH)
+            .detail(t!("devices-jam-join-detail"))
             .child(
-                Modal::new("jam-join", t!("devices-jam-join-title"))
-                    .w(theme.metrics.cover * JOIN_WIDTH)
-                    .detail(t!("devices-jam-join-detail"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(self.link.clone()))
-                            .child(
-                                // as tall as the field beside it, so the two read as one row
-                                Button::new("jam-paste")
-                                    .secondary()
-                                    .h(theme.metrics.field)
-                                    .icon("icons/clipboard-paste.svg")
-                                    .label(t!("devices-jam-paste"))
-                                    .on_click(move |_, window, cx| {
-                                        let Some(text) =
-                                            cx.read_from_clipboard().and_then(|item| item.text())
-                                        else {
-                                            return;
-                                        };
-                                        link.update(cx, |input, cx| {
-                                            input.set_text(text.trim().to_owned(), cx);
-                                            input.focus(window, cx);
-                                        });
-                                    }),
-                            ),
-                    )
-                    .action(
-                        Button::new("cancel-jam-join")
-                            .ghost()
-                            .label(t!("common-cancel"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    )
-                    .action(
-                        Button::new("confirm-jam-join")
-                            .primary()
-                            .disabled(!ready)
-                            .label(t!("devices-jam-invite-join"))
-                            .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
-                    )
-                    .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                Form::new("jam-join-form").field(
+                    Field::new(&self.link, cx).end(
+                        // as tall as the field beside it, so the two read as one row
+                        Button::new("jam-paste")
+                            .secondary()
+                            .h(theme.metrics.field)
+                            .icon("icons/clipboard-paste.svg")
+                            .label(t!("common-paste"))
+                            .on_click(move |_, window, cx| {
+                                let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                else {
+                                    return;
+                                };
+                                link.update(cx, |input, cx| {
+                                    input.set_text(single_line(text.trim()), cx);
+                                    input.focus(window, cx);
+                                });
+                            }),
+                    ),
+                ),
             )
+            .action(
+                Button::new("cancel-jam-join")
+                    .ghost()
+                    .label(t!("common-cancel"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            )
+            .action(
+                Button::new("confirm-jam-join")
+                    .primary()
+                    .disabled(!ready)
+                    .label(t!("devices-jam-invite-join"))
+                    .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
+            )
+            .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
+            .on_submit(cx.listener(|this, _, window, cx| this.join(window, cx)))
             .into_any_element()
     }
 }
@@ -287,9 +262,7 @@ impl Render for JamJoin {
 /// hands that back.
 pub(crate) struct JamCode {
     devices: Entity<Devices>,
-    focus: FocusHandle,
-    restore: Option<FocusHandle>,
-    shown: bool,
+    focus: ModalFocus,
 }
 
 impl JamCode {
@@ -298,23 +271,20 @@ impl JamCode {
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         Self {
             devices,
-            focus: cx.focus_handle(),
-            restore: None,
-            shown: false,
+            focus: ModalFocus::new(cx),
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release(window, cx);
+        self.focus.release(window, cx);
         self.devices
             .update(cx, |devices, cx| devices.show_code(false, cx));
     }
+}
 
-    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.restore.take() {
-            window.focus(&focus, cx);
-        }
-        self.shown = false;
+impl Overlay for JamCode {
+    fn open(&self, _: &Window, cx: &App) -> bool {
+        self.devices.read(cx).code_shown()
     }
 }
 
@@ -329,16 +299,10 @@ impl Render for JamCode {
                 Some((host_name(jam).map(str::to_owned), link))
             });
         let Some((host, link)) = shown else {
-            if self.shown {
-                self.release(window, cx);
-            }
+            self.focus.leave(window, cx);
             return div().into_any_element();
         };
-        if !self.shown {
-            self.restore = window.focused(cx);
-            window.focus(&self.focus, cx);
-            self.shown = true;
-        }
+        self.focus.enter(window, cx);
 
         let theme = *cx.theme();
         let title = match host.as_deref() {
@@ -346,170 +310,133 @@ impl Render for JamCode {
             None => t!("devices-jam-code-title-anonymous"),
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .key_context(FORM_CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                cx.stop_propagation();
-                this.close(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Submit, window, cx| {
-                cx.stop_propagation();
-                this.close(window, cx);
-            }))
+        Modal::new("jam-code", title)
+            .focus(self.focus.handle())
             .child(
-                Modal::new("jam-code", title)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_center()
-                            .child(Qr::new(link.clone()).size(CODE).rounded(theme.radius * 2.)),
-                    )
-                    .action(
-                        Button::new("copy-jam-code")
-                            .ghost()
-                            .label(t!("devices-jam-copy"))
-                            .on_click(move |_, _, cx| copy_link(&link, cx)),
-                    )
-                    .action(
-                        Button::new("close-jam-code")
-                            .primary()
-                            .label(t!("devices-jam-code-close"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    )
-                    .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(Qr::new(link.clone()).size(CODE).rounded(theme.radius * 2.)),
             )
-            .into_any_element()
-    }
-}
-
-/// The list of people in the Jam the listener is in, opened as a popup over the player bar. The
-/// owner gets a button to remove anyone else. It closes by itself once the Jam is over.
-pub(crate) struct JamPeople {
-    devices: Entity<Devices>,
-    /// Where the list ends while it is open.
-    at: Option<Point<Pixels>>,
-}
-
-impl JamPeople {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let devices = Sonora::global(cx).devices.clone();
-        cx.observe(&devices, |this, devices, cx| {
-            if devices.read(cx).jam().is_none() {
-                this.at = None;
-            }
-            cx.notify();
-        })
-        .detach();
-        Self { devices, at: None }
-    }
-
-    /// Opens the list upward from `at`, a point on the strip or menu that asked for it.
-    pub fn show(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.at = Some(at);
-        cx.notify();
-    }
-}
-
-impl Render for JamPeople {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(at) = self.at else {
-            return div().absolute().into_any_element();
-        };
-        let Some(jam) = self.devices.read(cx).jam() else {
-            return div().absolute().into_any_element();
-        };
-
-        let theme = *cx.theme();
-        let size = theme.metrics.control_small;
-        let devices = self.devices.clone();
-        let rows = jam.members.iter().enumerate().map(|(index, member)| {
-            let removable = jam.owner && !member.host && !member.you;
-            let id = member.id.clone();
-            let devices = devices.clone();
-            // a profile is opened by the account name, which the id stands in for when missing
-            let profile = [&member.username, &member.id]
-                .into_iter()
-                .find(|id| !id.is_empty())
-                .map(|id| SharedString::from(id.clone()));
-
-            MenuItem::new(("jam-member", index), name(member).to_owned())
-                .leading(face(member, size))
-                .trailing(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(member.host, |this| {
-                            this.child(badge(t!("devices-jam-host"), theme))
-                        })
-                        .when(member.you, |this| {
-                            this.child(badge(t!("devices-jam-you"), theme))
-                        })
-                        .when(removable, |this| {
-                            this.child(
-                                Button::new(("jam-remove", index))
-                                    .small()
-                                    .label(t!("devices-jam-remove"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        devices.read(cx).kick(&id)
-                                    }),
-                            )
-                        }),
-                )
-                .when_none(&profile, |this| this.disabled())
-                .when_some(profile, |this, profile| {
-                    this.on_click(cx.listener(move |this, _, _, cx| {
-                        this.at = None;
-                        cx.notify();
-                        navigate(Destination::User(profile.clone()), cx);
-                    }))
-                })
-        });
-
-        Popup::new(at, Menu::new("jam-people").w(Picker::WIDE).items(rows))
-            .above()
-            .on_close(cx.listener(|this, _, _, cx| {
-                this.at = None;
-                cx.notify();
-            }))
+            .action(
+                Button::new("copy-jam-code")
+                    .ghost()
+                    .label(t!("devices-jam-copy"))
+                    .on_click(move |_, _, cx| copy_link(&link, cx)),
+            )
+            .action(
+                Button::new("close-jam-code")
+                    .primary()
+                    .label(t!("devices-jam-code-close"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            )
+            .on_dismiss(cx.listener(|this, _, window, cx| this.close(window, cx)))
+            .on_submit(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .into_any_element()
     }
 }
 
 /// Copies a Jam's link and says so.
 pub(crate) fn copy_link(link: &str, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(link.to_owned()));
-    Toasts::show(Outcome::Done, "toast-link-copied", cx);
+    copy_text(link, "toast-link-copied", cx);
 }
 
 /// The name of the person who owns `jam`, when the provider gave one.
 pub(crate) fn host_name(jam: &Jam) -> Option<&str> {
-    jam.host()
+    jam.members
+        .iter()
+        .find(|member| member.host)
         .map(|host| host.name.as_str())
         .filter(|name| !name.is_empty())
 }
 
 /// What to call `member`: their name, or the id the provider knows them by when it gave none.
-fn name(member: &JamMember) -> &str {
+pub(crate) fn name(member: &JamMember) -> &str {
     match member.name.is_empty() {
         true => &member.id,
         false => &member.name,
     }
 }
 
-/// A member's round picture at `size`, or while they have none a person glyph on the colour
-/// their id picks, so two people without pictures still tell apart.
+/// A member's round picture at `size`, or while they have none the first letter of their name
+/// on the colour their id picks, so two people without pictures still tell apart. A name with no
+/// letter to show gets a person glyph instead.
 pub(crate) fn face(member: &JamMember, size: Pixels) -> AnyElement {
-    if let Some(image) = &member.image {
+    portrait(&member.id, name(member), member.image.as_ref(), size)
+}
+
+/// The face of whoever queued a song, drawn as `face` draws them in the list of members, so the
+/// same person keeps the same picture or colour everywhere.
+pub(crate) fn adder_face(added: &Contributor, size: Pixels) -> AnyElement {
+    portrait(&added.id, &added.name, added.avatar.as_ref(), size)
+}
+
+/// The face of whoever queued the playing song, on the bottom right corner of a cover `cover`
+/// wide, ringed in `ring` so it stands apart from the art. It links to their profile and names
+/// them on hover. The cover's box has to be `relative`.
+pub(crate) fn stamp(
+    id: &'static str,
+    added: &Contributor,
+    cover: Pixels,
+    ring: Hsla,
+    window: &Window,
+) -> AnyElement {
+    let face = ui::snapped(cover * STAMP, window);
+    let ring_width = ui::snapped(STAMP_RING, window);
+    let outer = face + ring_width * 2.;
+    let reach = -ui::snapped(face * STAMP_REACH, window);
+    let name = t!("queue-added-by", name = added.name.as_str());
+    div()
+        .id(id)
+        .absolute()
+        .right(reach)
+        .bottom(reach)
+        .size(outer)
+        .rounded_full()
+        .border(ring_width)
+        .border_color(ring)
+        .bg(ring)
+        .aria_label(name.clone())
+        .link(Destination::User(added.id.clone().into()))
+        .tip_label(name, Perch::Above)
+        .child(adder_face(added, face))
+        .into_any_element()
+}
+
+/// The round mark of the provider `slug`, on the bottom right corner of a face `face` wide, in
+/// a disc of `ring`, the surface's colour, so it stands apart from the picture. The face's box
+/// has to be `relative`.
+pub(crate) fn mark(slug: &str, face: Pixels, ring: Hsla, window: &Window, cx: &App) -> AnyElement {
+    let mark = ProviderMark::of(slug);
+    let outer = ui::snapped(face * MARK, window);
+    let reach = -ui::snapped(outer * MARK_REACH, window);
+    div()
+        .absolute()
+        .right(reach)
+        .bottom(reach)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(outer)
+        .rounded_full()
+        .bg(ring)
+        .child(
+            svg()
+                .path(icons::path(mark.logo()))
+                .size(outer * MARK_LOGO)
+                .text_color(mark.brand(cx)),
+        )
+        .into_any_element()
+}
+
+/// The round picture behind `face` and `adder_face`, for the person `id` names.
+fn portrait(id: &str, name: &str, image: Option<&String>, size: Pixels) -> AnyElement {
+    if let Some(image) = image {
         return Avatar::new(Some(image.clone()))
             .size(size)
             .into_any_element();
     }
-    let color = color_of(&member.id);
+    let color = color_of(id);
     let glyph = Hsla {
         l: color.l * GLYPH_SHADE,
         ..color
@@ -522,13 +449,26 @@ pub(crate) fn face(member: &JamMember, size: Pixels) -> AnyElement {
         .size(size)
         .rounded_full()
         .bg(color)
-        .child(
-            svg()
-                .path(icons::path("icons/user.svg"))
-                .size(size * GLYPH)
-                .text_color(glyph),
-        )
+        .map(|this| match initial(name) {
+            Some(letter) => this
+                .text_size(size * INITIAL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(INITIAL_COLOR))
+                .child(letter),
+            None => this.child(
+                svg()
+                    .path(icons::path("icons/user.svg"))
+                    .size(size * GLYPH)
+                    .text_color(glyph),
+            ),
+        })
         .into_any_element()
+}
+
+/// The capital of the first letter or digit in `name`, if it has one.
+fn initial(name: &str) -> Option<SharedString> {
+    let first = name.chars().find(|c| c.is_alphanumeric())?;
+    Some(first.to_uppercase().collect::<String>().into())
 }
 
 /// The placeholder colour for the person `id` names, the same one on every launch.
@@ -551,7 +491,7 @@ pub(crate) fn faces(
     size: Pixels,
     spread: f32,
     window: &Window,
-    theme: Theme,
+    theme: &Theme,
 ) -> Div {
     let shown = members.len().min(limit);
     let more = members.len().saturating_sub(limit);
@@ -607,14 +547,19 @@ pub(crate) fn faces(
                     .bg(theme.secondary)
                     .text_size(theme.text(Text::Tiny))
                     .text_color(theme.muted_foreground)
-                    .child(t!("devices-jam-more", count = more)),
+                    .child(t!("common-more-count", count = more)),
             )
         })
 }
 
-/// A small tag beside a member's name.
-fn badge(label: SharedString, theme: Theme) -> impl IntoElement {
-    div()
+/// A small tag beside a member's name, which screen readers reach under `id`.
+pub(crate) fn badge(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    theme: &Theme,
+) -> impl IntoElement {
+    Label::new(label)
+        .spoken(id)
         .flex_none()
         .px_2()
         .py_0p5()
@@ -622,5 +567,4 @@ fn badge(label: SharedString, theme: Theme) -> impl IntoElement {
         .bg(theme.muted)
         .text_size(theme.text(Text::Tiny))
         .text_color(theme.muted_foreground)
-        .child(label)
 }

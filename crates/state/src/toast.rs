@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -28,18 +29,24 @@ pub enum Target {
     Album(SharedString),
     Artist(SharedString),
     Playlist(SharedString),
-    /// The Playback tab of settings, where the Widevine module is managed.
+    /// The Playback tab of settings, where the Widevine module and Soloist are managed.
     PlaybackSettings,
+    /// The streaming services page of settings, where a provider is signed in again.
+    ProviderSettings,
+    /// The music folders page of settings, where local folders are added and rescanned.
+    MusicFolders,
 }
 
-/// A button on a toast. Pressing it runs the handler, opens the target if there is one, and
-/// then dismisses the toast.
+/// A button on a toast. Pressing it runs the handler, opens the target or the link if there is
+/// one, and then dismisses the toast.
 #[derive(Clone)]
 pub struct ToastAction {
     /// The Fluent key of the button's label.
     pub key: SharedString,
     /// The page the button opens after the handler has run.
     pub target: Option<Target>,
+    /// The web page the button opens in the browser after the handler has run.
+    pub url: Option<SharedString>,
     run: Run,
 }
 
@@ -48,6 +55,7 @@ impl ToastAction {
         Self {
             key: key.into(),
             target: None,
+            url: None,
             run: Rc::new(run),
         }
     }
@@ -84,6 +92,8 @@ pub struct Toast {
     /// Runs when the listener dismisses the toast by its cross or a swipe. Closing it from code
     /// or letting it expire runs nothing.
     dismissed: Option<Run>,
+    /// Runs when the toast's clock runs out. Closing it from code or by hand runs nothing.
+    expired: Option<Run>,
     /// How long the toast stays while nobody holds it, or `None` to stay until dismissed.
     linger: Option<Duration>,
     /// When the clock last started running.
@@ -107,6 +117,7 @@ impl Toast {
             cancel: None,
             progress: None,
             dismissed: None,
+            expired: None,
             single_line: false,
             linger: match outcome {
                 Outcome::Loading => None,
@@ -128,8 +139,14 @@ impl Toast {
         self
     }
 
+    /// Adds a second line. It goes through [`music::redact`] first, since the detail is often an
+    /// error that names the url it failed on, and people share screenshots of toasts.
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
-        self.detail = Some(detail.into());
+        let detail = detail.into();
+        self.detail = Some(match music::redact(&detail) {
+            Cow::Borrowed(_) => detail,
+            Cow::Owned(clean) => clean.into(),
+        });
         self
     }
 
@@ -170,10 +187,31 @@ impl Toast {
         self
     }
 
+    /// Adds a button that runs `run` and then opens the target's page.
+    pub fn lead(
+        mut self,
+        key: impl Into<SharedString>,
+        target: Target,
+        run: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        let mut action = ToastAction::new(key, run);
+        action.target = Some(target);
+        self.action = Some(action);
+        self
+    }
+
+    /// Adds a button that opens `url` in the browser.
+    pub fn visit(mut self, key: impl Into<SharedString>, url: impl Into<SharedString>) -> Self {
+        let mut action = ToastAction::new(key, |_| {});
+        action.url = Some(url.into());
+        self.action = Some(action);
+        self
+    }
+
     /// Adds an Undo button. `run` puts back what the toast reports was removed, and has to cope
     /// with everything that may have changed since, since the toast stays up for seconds.
     pub fn undo(self, run: impl Fn(&mut App) + 'static) -> Self {
-        self.action("toast-undo", run)
+        self.action("common-undo", run)
     }
 
     /// Shows how far the work has got, from 0 to 1, as a ring that fills in place of the spinner.
@@ -192,6 +230,12 @@ impl Toast {
     /// undo what the toast reports, such as a download under way.
     pub fn on_dismiss(mut self, run: impl Fn(&mut App) + 'static) -> Self {
         self.dismissed = Some(Rc::new(run));
+        self
+    }
+
+    /// Runs `run` when the toast's clock runs out, for work that waits out the chance to undo it.
+    pub fn on_expire(mut self, run: impl Fn(&mut App) + 'static) -> Self {
+        self.expired = Some(Rc::new(run));
         self
     }
 
@@ -457,7 +501,19 @@ impl Toasts {
         };
         let clock = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            this.update(cx, |this, cx| this.dismiss(id, cx)).ok();
+            this.update(cx, |this, cx| {
+                let expired = this
+                    .shown
+                    .iter()
+                    .find(|toast| toast.id == id)
+                    .and_then(|toast| toast.expired.clone());
+                this.dismiss(id, cx);
+                // outside the stack's update, so it may read or post toasts
+                if let Some(run) = expired {
+                    cx.defer(move |cx| run(cx));
+                }
+            })
+            .ok();
         });
         self.clocks.insert(id, clock);
     }

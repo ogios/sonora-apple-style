@@ -7,11 +7,11 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
-    point, px, quad, rems, size,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LetterSpacing,
+    Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
+    Window, black, phi, point, px, quad, rems, size,
 };
-use collections::HashSet;
+use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -298,6 +298,12 @@ pub struct Style {
     /// Blur whatever is painted behind this element
     pub backdrop_blur: Option<Pixels>,
 
+    /// Mix the blurred backdrop towards a colour
+    pub backdrop_tint: Option<BackdropTint>,
+
+    /// Saturate the blurred backdrop by this factor before the tint
+    pub backdrop_saturation: Option<f32>,
+
     /// Draw this element and its subtree offscreen, and put the result through these effects
     pub filter: LayerFilter,
 
@@ -310,6 +316,16 @@ pub struct Style {
 
     /// The opacity of this element
     pub opacity: Option<f32>,
+
+    /// Whether this element and its subtree are laid out and painted on the device pixel grid.
+    /// `Some(false)` takes the subtree off the grid, `Some(true)` puts it back inside such a
+    /// subtree, and `None` follows the parent.
+    pub pixel_snap: Option<bool>,
+
+    /// Whether this element and its subtree lay their horizontal edges out on the device pixel
+    /// grid, where that differs from `pixel_snap`. `None` follows `pixel_snap`, and painting
+    /// follows `pixel_snap` alone.
+    pub pixel_snap_x: Option<bool>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -352,6 +368,18 @@ pub enum Visibility {
     Visible,
     /// The element should not be drawn, but should still take up space in the layout.
     Hidden,
+}
+
+/// The colour a backdrop blur is mixed towards, alpha included, and how far. Unlike a
+/// background laid over the blur, the mix can make the backdrop clearer as well as denser: a
+/// tint with a see-through window's own alpha hides what is painted behind the element while
+/// letting the desktop through just as much as the window does, whatever passes under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackdropTint {
+    /// The colour the backdrop is mixed towards, with the alpha it is mixed towards.
+    pub color: Hsla,
+    /// How far the backdrop is mixed, from 0 for the plain blur to 1 for the colour alone.
+    pub amount: f32,
 }
 
 /// The possible values of the box-shadow property
@@ -499,6 +527,9 @@ pub struct LayerFilter {
     /// `(0, 0)` is its top left corner, `(1, 1)` its bottom right. Defaults to
     /// the centre.
     pub scale_origin: Option<Point<f32>>,
+    /// Clip the layer to the element's bounds and its rounded corners. An element without
+    /// rounded corners paints as it would without the layer.
+    pub clip_corners: bool,
 }
 
 impl LayerFilter {
@@ -509,6 +540,7 @@ impl LayerFilter {
             && self.fade_bottom.is_none()
             && self.fade_left.is_none()
             && self.fade_right.is_none()
+            && !self.clip_corners
             && self.scale.is_none_or(|scale| scale == 1.0)
             && self
                 .translate
@@ -543,6 +575,9 @@ pub struct TextStyle {
 
     /// The font style, e.g. italic
     pub font_style: FontStyle,
+
+    /// The space after each character, in ems, like CSS `letter-spacing`
+    pub letter_spacing: LetterSpacing,
 
     /// The background color of the text
     pub background_color: Option<Hsla>,
@@ -582,6 +617,7 @@ impl Default for TextStyle {
             line_height: phi(),
             font_weight: FontWeight::default(),
             font_style: FontStyle::default(),
+            letter_spacing: LetterSpacing::default(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -636,6 +672,7 @@ impl TextStyle {
             fallbacks: self.font_fallbacks.clone(),
             weight: self.font_weight,
             style: self.font_style,
+            letter_spacing: self.letter_spacing,
         }
     }
 
@@ -654,6 +691,7 @@ impl TextStyle {
                 fallbacks: self.font_fallbacks.clone(),
                 weight: self.font_weight,
                 style: self.font_style,
+                letter_spacing: self.letter_spacing,
             },
             color: self.color,
             background_color: self.background_color,
@@ -759,7 +797,13 @@ impl Style {
                         point(min.x, bounds.origin.y),
                         point(max.x, bounds.bottom_right().y),
                     ),
-                    // x hidden, y visible
+                    // x hidden, y visible: only the width clips, as truncated text needs, so
+                    // glyphs reaching past a tight line height still draw whole
+                    (false, true) if self.overflow.x == Overflow::Hidden => Bounds::from_corners(
+                        point(min.x, Pixels::MIN / 2.),
+                        point(max.x, Pixels::MAX / 2.),
+                    ),
+                    // x scrolls, y visible
                     (false, true) => Bounds::from_corners(
                         point(bounds.origin.x, min.y),
                         point(bounds.bottom_right().x, max.y),
@@ -785,9 +829,21 @@ impl Style {
             return self.paint_sharp(bounds, window, cx, continuation);
         }
 
-        window.with_filter(bounds, self.filter, self.shadow_reach(), |window| {
-            self.paint_sharp(bounds, window, cx, continuation)
-        });
+        let corners = match self.filter.clip_corners {
+            true => self
+                .corner_radii
+                .to_pixels(window.rem_size())
+                .clamp_radii_for_quad_size(bounds.size),
+            false => Corners::default(),
+        };
+        window.with_clipped_filter(
+            bounds,
+            self.filter,
+            corners,
+            self.corner_smoothing.clamp(0., 1.),
+            self.shadow_reach(),
+            |window| self.paint_sharp(bounds, window, cx, continuation),
+        );
     }
 
     /// How far this element's drop shadows reach past its bounds, the gaussian tail included,
@@ -831,7 +887,9 @@ impl Style {
         window.paint_drop_shadows(bounds, corner_radii, smoothing, &self.box_shadow);
 
         if let Some(blur) = self.backdrop_blur {
-            window.paint_backdrop(bounds, corner_radii, smoothing, blur);
+            let tint = self.backdrop_tint.unwrap_or_default();
+            let saturation = self.backdrop_saturation.unwrap_or(1.);
+            window.paint_backdrop(bounds, corner_radii, smoothing, blur, saturation, tint);
         }
 
         let background_color = self.background.as_ref().and_then(Fill::color);
@@ -938,10 +996,14 @@ impl Default for Style {
             corner_smoothing: 0.,
             box_shadow: Default::default(),
             backdrop_blur: None,
+            backdrop_tint: None,
+            backdrop_saturation: None,
             filter: LayerFilter::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            pixel_snap: None,
+            pixel_snap_x: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,
@@ -1137,7 +1199,7 @@ pub fn combine_highlights(
     endpoints.sort_unstable_by_key(|(position, _, _)| *position);
     let mut endpoints = endpoints.into_iter().peekable();
 
-    let mut active_styles = HashSet::default();
+    let mut active_styles = FxHashSet::default();
     let mut ix = 0;
     iter::from_fn(move || {
         while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {
@@ -1467,8 +1529,6 @@ mod tests {
 
     use super::*;
 
-    use util_macros::perf;
-
     #[test]
     fn layer_filter_scale_participates_in_none_detection() {
         let mut filter = LayerFilter::default();
@@ -1500,7 +1560,7 @@ mod tests {
         let _ = StyleRefinement::default().layer_scale(f32::NAN);
     }
 
-    #[perf]
+    #[test]
     fn test_basic_highlight_style_combination() {
         let style_a = HighlightStyle::default();
         let style_b = HighlightStyle::default();
@@ -1511,7 +1571,7 @@ mod tests {
             "Combining empty styles should not produce a non-empty style."
         );
 
-        let mut style_b = HighlightStyle {
+        let style_b = HighlightStyle {
             color: Some(red()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
@@ -1541,7 +1601,7 @@ mod tests {
             "Blending a style with an empty style should not change the style."
         );
 
-        let mut style_c = expected_style;
+        let style_c = expected_style;
 
         let style_d = HighlightStyle {
             color: Some(blue().alpha(0.7)),
@@ -1585,7 +1645,7 @@ mod tests {
         );
     }
 
-    #[perf]
+    #[test]
     fn test_combine_highlights() {
         assert_eq!(
             combine_highlights(
@@ -1674,7 +1734,7 @@ mod tests {
         );
     }
 
-    #[perf]
+    #[test]
     fn test_text_style_refinement() {
         let mut style = Style::default();
         style.refine(&StyleRefinement::default().text_size(px(20.0)));

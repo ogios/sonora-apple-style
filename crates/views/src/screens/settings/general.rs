@@ -1,104 +1,134 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, SharedString, Window};
+use gpui::{AnyElement, Context, SharedString};
 use i18n::{Language, t};
-use router::{NavEntry, Screen};
-use ui::{MenuItem, OptionCard, Pace, Picker, Rounding, Saver, Stillness, Switch};
+use router::Screen;
+use state::Source;
+use ui::{MenuItem, Picker, Switch};
 
-use super::appearance::corner;
-use super::rows::{grid, segmented};
+use super::Row;
 use super::{Group, LANGUAGES, SettingsView, Slot};
 use crate::shared::popups::matches_query;
 
 const STARTUP: &str = "startup";
-const ENTRIES: &str = "entries";
+const PROVIDER: &str = "provider";
 
 impl SettingsView {
-    pub(super) fn general_groups(&self, cx: &App) -> Vec<Group> {
+    /// The General page: how Sonora starts, how its window lives on the desktop, and how its
+    /// menus behave. How things look is on the Appearance tab.
+    pub(super) fn general_groups(&self) -> Vec<Group> {
         vec![
-            Group::new("settings-group-startup", "icons/house.svg").rows([
+            Group::new("settings-group-startup").rows([
+                Slot::LaunchAtLogin,
                 Slot::Startup,
-                Slot::Entries,
+                Slot::Provider,
                 Slot::Language,
             ]),
-            Group::new("settings-group-window", "icons/panel-left-open.svg")
-                .rows([Slot::Tray, Slot::TrayIcon])
-                .rows(self.decoration_slots(cx)),
-            Group::new("settings-group-motion", "icons/loader-circle.svg").rows([
-                Slot::Motion,
-                Slot::Pace,
-                Slot::Saver,
-            ]),
-            Group::new("settings-group-context-menus", "icons/list.svg").rows([Slot::AdaptiveMenu]),
+            Group::new("settings-group-window")
+                .rows([Slot::Tray, Slot::TrayIcon, Slot::NowPlayingOnFileOpen])
+                .rows(taskbar_slots()),
+            Group::new("settings-group-context-menus").rows([Slot::AdaptiveMenu]),
         ]
-    }
-
-    /// The rows about the window's own frame, which differ by platform.
-    #[allow(
-        unused_variables,
-        reason = "cx is only read on Linux and FreeBSD, where rounding follows the decorations"
-    )]
-    fn decoration_slots(&self, cx: &App) -> Vec<Slot> {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let mut slots = vec![Slot::ServerSideDecorations, Slot::Side, Slot::TrafficLights];
-        // Server-side decorations put the compositor in charge of the frame, so window
-        // rounding is only ever this app's call with client-side ones.
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if !self.settings.read(cx).server_side_decorations() {
-            slots.push(Slot::WindowRounding);
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
-        let slots = vec![
-            Slot::Decorations,
-            Slot::Side,
-            Slot::TrafficLights,
-            Slot::WindowRounding,
-        ];
-        #[cfg(target_os = "macos")]
-        let slots = vec![Slot::Decorations, Slot::WindowRounding];
-        slots
     }
 
     pub(super) fn startup_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let chosen = Screen::from_id(self.settings.read(cx).startup()).unwrap_or(Screen::Home);
         let current = i18n::lookup(chosen.key(), None);
-        let guest = !self.session.read(cx).authenticated();
 
         let picker = Picker::new(STARTUP, &self.popovers, current)
             .width(Picker::NARROW)
             .items(Screen::ALL.map(|screen| {
-                let item = MenuItem::new(screen.id(), i18n::lookup(screen.key(), None))
-                    .selected(screen == chosen);
-                match guest && screen.needs_account() {
-                    true => item.disabled().tooltip("settings-startup-no-guest"),
-                    false => item.on_click(cx.listener(move |this, _, _, cx| {
+                MenuItem::new(screen.id(), i18n::lookup(screen.key(), None))
+                    .selected(screen == chosen)
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings
                             .update(cx, |settings, cx| settings.set_startup(screen.id(), cx));
-                        cx.notify();
-                    })),
-                }
-            }));
-
-        self.row(t!("settings-startup"), picker.into_any_element())
-    }
-
-    pub(super) fn entries_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let picker = Picker::new(ENTRIES, &self.popovers, t!("settings-entries-pick"))
-            .width(Picker::REGULAR)
-            .sticky()
-            .items(NavEntry::ALL.map(|entry| {
-                let shown = self.settings.read(cx).nav_shown(entry.id());
-
-                MenuItem::new(entry.id(), i18n::lookup(entry.key(), None))
-                    .selected(shown)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.update(cx, |settings, cx| {
-                            settings.set_nav_shown(entry.id(), !shown, cx)
-                        });
                         cx.notify();
                     }))
             }));
 
-        self.row(t!("settings-entries"), picker.into_any_element())
+        Row::picker(t!("settings-startup"), picker).into_any_element()
+    }
+
+    pub(super) fn provider_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let configured = self.settings.read(cx).startup_provider().map(str::to_owned);
+        let providers: Vec<_> = self
+            .session
+            .read(cx)
+            .sources()
+            // every kept account, a provider with none under its own slug, and offline
+            .filter(|source| match source {
+                Source::Account(provider) => provider.stored || !provider.spare,
+                Source::Offline { .. } => true,
+            })
+            .fold(Vec::new(), |mut listed: Vec<Source>, source| {
+                let taken = empty_slot(&source)
+                    .is_some_and(|kind| listed.iter().any(|shown| empty_slot(shown) == Some(kind)));
+                if !taken {
+                    listed.push(source);
+                }
+                listed
+            })
+            .into_iter()
+            .map(|source| {
+                let provider = match source {
+                    Source::Offline { slug, .. } => return (slug, t!("login-offline-title")),
+                    Source::Account(provider) => provider,
+                };
+                // the accounts of a provider kept on several servers go by their own names
+                let label = crate::shared::account_label(&provider).filter(|_| provider.several);
+                let name = match label {
+                    Some(label) => t!(
+                        "settings-provider-account",
+                        provider = provider.name,
+                        account = &label
+                    ),
+                    None => SharedString::from(provider.name),
+                };
+                // an empty slot stands for its provider, whose own slug always exists
+                let slug = match provider.stored {
+                    true => provider.slug,
+                    false => provider.kind,
+                };
+                (slug, name)
+            })
+            .collect();
+        let current = match configured.as_deref() {
+            None => t!("settings-provider-last-used"),
+            Some(slug) => providers
+                .iter()
+                .find(|(provider, _)| *provider == slug)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| t!("common-unavailable", name = slug)),
+        };
+
+        let mut picker = Picker::new(PROVIDER, &self.popovers, current)
+            .width(Picker::REGULAR)
+            .items([
+                MenuItem::new("provider-last-used", t!("settings-provider-last-used"))
+                    .selected(configured.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.update(cx, |settings, cx| {
+                            settings.set_startup_provider(None, cx);
+                        });
+                        this.popovers.close();
+                        cx.notify();
+                    })),
+            ]);
+
+        for (slug, name) in providers {
+            let selected = configured.as_deref() == Some(slug);
+            picker = picker.item(MenuItem::new(slug, name).selected(selected).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.update(cx, |settings, cx| {
+                        settings.set_startup_provider(Some(slug), cx);
+                    });
+                    this.popovers.close();
+                    cx.notify();
+                }),
+            ));
+        }
+
+        Row::picker(t!("settings-provider"), picker).into_any_element()
     }
 
     pub(super) fn language_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -123,11 +153,12 @@ impl SettingsView {
         let submitted = entries.clone();
 
         let picker = Picker::new(LANGUAGES, &self.popovers, current)
+            .name(t!("settings-language"))
             .width(Picker::WIDE)
             .menu(self.languages.menu("languages-menu", Picker::WIDE))
             .items(entries.into_iter().enumerate().map(|(place, (id, label))| {
                 MenuItem::new(id, label)
-                    .selected(place == cursor)
+                    .highlighted(place == cursor)
                     .checked(chosen == id)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings
@@ -155,216 +186,119 @@ impl SettingsView {
             cx,
         );
 
-        self.row(t!("settings-language"), picker.into_any_element())
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub(super) fn server_side_decorations_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let enabled = self.settings.read(cx).server_side_decorations();
-
-        self.row(
-            t!("settings-server-side-decorations"),
-            Switch::new("server-side-decorations", enabled)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let decorations = this.settings.update(cx, |settings, cx| {
-                        settings.set_server_side_decorations(!enabled, cx);
-                        settings.window_decorations()
-                    });
-                    window.request_decorations(decorations);
-                }))
-                .into_any_element(),
-        )
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    pub(super) fn decorations_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).window_controls();
-
-        self.row(
-            t!("settings-window-controls"),
-            Switch::new("window-controls", on)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_window_controls(!on, cx));
-                }))
-                .into_any_element(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn traffic_light_controls_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).traffic_light_controls();
-
-        self.row(
-            t!("settings-traffic-light-controls"),
-            Switch::new("traffic-light-controls", on)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.update(cx, |settings, cx| {
-                        settings.set_traffic_light_controls(!on, cx)
-                    });
-                }))
-                .into_any_element(),
-        )
-    }
-
-    /// The window's corners as one card per rounding, each showing a corner at that radius.
-    /// AppKit has no square window, so macOS offers only the corners it can draw.
-    #[cfg(any(
-        target_os = "windows",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "macos"
-    ))]
-    pub(super) fn window_rounding_row(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let current = self.settings.read(cx).window_rounding();
-        let offered = Rounding::ALL
-            .into_iter()
-            .filter(|rounding| cfg!(not(target_os = "macos")) || *rounding != Rounding::Square)
-            .collect::<Vec<_>>();
-
-        let cards =
-            grid(offered.len() as u16, window, cx).children(offered.into_iter().map(|rounding| {
-                OptionCard::new(SharedString::from(format!("window-{}", rounding.id())))
-                    .thumb(corner(rounding, cx))
-                    .label(rounding.label())
-                    .selected(current == rounding)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.update(cx, |settings, cx| {
-                            settings.set_window_rounding(rounding, cx)
-                        });
-                        cx.notify();
-                    }))
-            }));
-
-        self.stacked(t!("settings-window-rounding"), cards)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn side_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let settings = self.settings.read(cx);
-        let left = settings.controls_on_left();
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let shown = !settings.server_side_decorations();
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        let shown = settings.window_controls();
-
-        let sides = segmented(
-            "controls-side",
-            [(true, t!("common-left")), (false, t!("common-right"))],
-            left,
-            cx.listener(move |this, left: &bool, _, cx| {
-                if !shown {
-                    return;
-                }
-                let left = *left;
-                this.settings
-                    .update(cx, |settings, cx| settings.set_controls_on_left(left, cx));
-            }),
-        )
-        .when(!shown, |bar| bar.opacity(0.65));
-
-        self.row(t!("settings-controls-side"), sides.into_any_element())
-    }
-
-    pub(super) fn motion_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.settings.read(cx).stillness();
-
-        let choices = segmented(
-            "motion",
-            Stillness::ALL.map(|choice| (choice, choice.label())),
-            current,
-            cx.listener(|this, choice: &Stillness, _, cx| {
-                let choice = *choice;
-                this.settings
-                    .update(cx, |settings, cx| settings.set_stillness(choice, cx));
-                cx.notify();
-            }),
-        );
-
-        self.row(t!("settings-motion"), choices.into_any_element())
-    }
-
-    pub(super) fn pace_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.settings.read(cx).pace();
-
-        let choices = segmented(
-            "pace",
-            Pace::ALL.map(|choice| (choice, choice.label())),
-            current,
-            cx.listener(|this, choice: &Pace, _, cx| {
-                let choice = *choice;
-                this.settings
-                    .update(cx, |settings, cx| settings.set_pace(choice, cx));
-                cx.notify();
-            }),
-        );
-
-        self.row(t!("settings-pace"), choices.into_any_element())
-    }
-
-    pub(super) fn saver_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.settings.read(cx).saver();
-
-        let choices = segmented(
-            "saver",
-            Saver::ALL.map(|choice| (choice, choice.label())),
-            current,
-            cx.listener(|this, choice: &Saver, _, cx| {
-                let choice = *choice;
-                this.settings
-                    .update(cx, |settings, cx| settings.set_saver(choice, cx));
-                cx.notify();
-            }),
-        );
-
-        super::Row::new(t!("settings-saver"), choices.into_any_element())
-            .detail(t!("settings-saver-detail"))
-            .into_any_element()
+        Row::new(t!("settings-language"), picker).into_any_element()
     }
 
     pub(super) fn adaptive_menu_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = self.settings.read(cx).adaptive_menu();
 
-        self.row(
+        Row::switch(
             t!("settings-adaptive-menu"),
-            Switch::new("adaptive-menu", on)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_adaptive_menu(!on, cx));
-                }))
-                .into_any_element(),
+            Switch::new("adaptive-menu", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings
+                    .update(cx, |settings, cx| settings.set_adaptive_menu(!on, cx));
+            })),
         )
+        .into_any_element()
+    }
+
+    pub(super) fn launch_at_login_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).launch_at_login();
+
+        Row::switch(
+            t!("settings-launch-at-login"),
+            Switch::new("launch-at-login", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings
+                    .update(cx, |settings, cx| settings.set_launch_at_login(!on, cx));
+            })),
+        )
+        .into_any_element()
     }
 
     pub(super) fn tray_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = self.settings.read(cx).close_to_tray();
 
-        self.row(
+        Row::switch(
             t!("settings-close-to-tray"),
-            Switch::new("close-to-tray", on)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_close_to_tray(!on, cx));
-                }))
-                .into_any_element(),
+            Switch::new("close-to-tray", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings
+                    .update(cx, |settings, cx| settings.set_close_to_tray(!on, cx));
+            })),
         )
+        .into_any_element()
     }
 
     pub(super) fn tray_icon_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let on = self.settings.read(cx).tray_icon();
 
-        self.row(
+        Row::switch(
             t!("settings-tray-icon"),
-            Switch::new("tray-icon", on)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings
-                        .update(cx, |settings, cx| settings.set_tray_icon(!on, cx));
-                }))
-                .into_any_element(),
+            Switch::new("tray-icon", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings
+                    .update(cx, |settings, cx| settings.set_tray_icon(!on, cx));
+            })),
         )
+        .into_any_element()
+    }
+
+    pub(super) fn now_playing_on_file_open_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).now_playing_on_file_open();
+
+        Row::switch(
+            t!("settings-now-playing-on-file-open"),
+            Switch::new("now-playing-on-file-open", on).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.settings.update(cx, |settings, cx| {
+                        settings.set_now_playing_on_file_open(!on, cx)
+                    });
+                },
+            )),
+        )
+        .into_any_element()
+    }
+
+    pub(super) fn taskbar_progress_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).taskbar_progress();
+
+        Row::switch(
+            t!("settings-taskbar-progress"),
+            Switch::new("taskbar-progress", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings
+                    .update(cx, |settings, cx| settings.set_taskbar_progress(!on, cx));
+            })),
+        )
+        .into_any_element()
+    }
+}
+
+/// The rows about the Windows taskbar button. Only Windows has that button, so the list is
+/// empty everywhere else and the row is left off the page.
+fn taskbar_slots() -> Vec<Slot> {
+    match cfg!(target_os = "windows") {
+        true => vec![Slot::TaskbarProgress],
+        false => Vec::new(),
+    }
+}
+
+/// The provider whose empty slot `source` is, so a list can show one empty slot per provider.
+fn empty_slot(source: &Source) -> Option<&'static str> {
+    match source {
+        Source::Account(provider) if !provider.stored => Some(provider.kind),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_progress_row_is_listed_only_on_windows() {
+        let slots = taskbar_slots();
+        assert_eq!(
+            slots.contains(&Slot::TaskbarProgress),
+            cfg!(target_os = "windows")
+        );
+        assert_eq!(slots.is_empty(), !cfg!(target_os = "windows"));
     }
 }

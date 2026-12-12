@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUTPUT = ROOT / "THIRD-PARTY.md"
+OUTPUT = ROOT / "docs" / "THIRD-PARTY.md"
 
 COPYRIGHT = re.compile(r"^\s*(?:#\s*)?Copyright\b.*$", re.MULTILINE)
 
@@ -24,21 +24,26 @@ The binary embeds:
 - Inter — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Pretendard Std 1.3.9 — SIL Open Font License 1.1, `assets/fonts/Pretendard-LICENSE.txt`
 - Noto Sans SC 2.004 (Regular, Medium and Bold instances of the variable font, subset to GB 2312 plus every character in the zh-CN interface text) — SIL Open Font License 1.1, `assets/fonts/NotoSansSC-LICENSE.txt`
+- Sonora Hangul, cut from Pretendard — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
+- Vazirmatn — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Lucide icons — ISC License, `assets/icons/lucide/LICENSE`
 - Iconoir — MIT License, `assets/icons/iconoir/LICENSE`
 - Remix Icon 4.8.0 — Apache License 2.0, `assets/icons/remix/LICENSE`
 - Solar Icon Set, Linear style — CC BY 4.0 by 480 Design, `assets/icons/solar/LICENSE`
 - Simple Icons brand marks — CC0 1.0, `assets/icons/common/LICENSE`
+- ListenBrainz mark — CC BY-SA 4.0 by the MetaBrainz Foundation, `assets/icons/common/LICENSE`
+- Libre.fm, Maloja and teal.fm marks — redrawn from each project's own logo, `assets/icons/common/LICENSE`
 
-Parts of `crates/music/src/netease` (the request encryption, the NetEase endpoints and
+Parts of `crates/netease` (the request encryption, the NetEase endpoints and
 their response shapes) are ported from the NetEase channel of Mineral
 <https://github.com/10knamesmore/Mineral>, MIT License, Copyright (c) 2025 wanger. The MIT
 License text is the one in the MIT section below.
 
 Several dependencies are covered by the Mozilla Public License 2.0 — notably the
-Symphonia decoders, `option-ext` and `priority-queue`. They are used unmodified;
-their source is available from the upstream repositories linked below and from
-<https://crates.io>.
+Symphonia decoders, `option-ext` and `priority-queue`. Symphonia is built from
+<https://github.com/sonorahq/Symphonia>, whose FLAC decoder is modified to read
+32-bit stereo streams. The others are used unmodified, and their source is
+available from the upstream repositories linked below and from <https://crates.io>.
 
 Where a dependency offers a choice of licenses, Sonora relies on the permissive
 option: Apache-2.0 for `self_cell`, MPL-2.0 for `priority-queue`.
@@ -55,7 +60,7 @@ def harvest():
         sys.exit("notices: cargo-about missing, run `cargo install cargo-about`")
 
     done = subprocess.run(
-        ["cargo", "about", "generate", "--format", "json"],
+        ["cargo", "about", "generate", "--config", "packaging/about.toml", "--format", "json"],
         cwd=ROOT,
         capture_output=True,
         text=True,

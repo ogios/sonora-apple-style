@@ -1,16 +1,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::chrome::Tool;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, div};
+use gpui::{App, div};
 use ui::{
-    ActiveTheme as _, Button, Filter, FilterChange, MenuItem, Mode, Picker, Popovers,
-    RangeScrubber, RangeState, Sort, SortAxis, Text, Toggle, eyebrow,
+    ActiveTheme as _, Button, Filter, FilterChange, Label, MenuItem, Mode, Picker, Popovers,
+    RangeScrubber, RangeState, Sort, SortAxis, Text,
 };
 
-const COLUMNS: &str = "columns";
 const FILTERS: &str = "filters";
 const SORTS: &str = "sorts";
+const VIEWS: &str = "view-toggle";
 
 #[derive(Default)]
 pub(crate) struct Sliders(RefCell<Vec<(&'static str, RangeState)>>);
@@ -28,38 +29,17 @@ impl Sliders {
     }
 }
 
-pub(crate) fn columns(
-    group: &Popovers,
-    toggles: Vec<Toggle>,
-    switch: impl Fn(&'static str, &mut App) + 'static,
-) -> AnyElement {
-    let switch = Rc::new(switch);
-
-    Picker::icon(COLUMNS, group, "icons/columns-3.svg")
-        .tooltip("tool-columns")
-        .sticky()
-        .items(toggles.into_iter().map(move |toggle| {
-            let key = toggle.key;
-            let switch = switch.clone();
-
-            MenuItem::new(key, toggle.label)
-                .selected(toggle.visible)
-                .on_click(move |_, _, cx| switch(key, cx))
-        }))
-        .into_any_element()
-}
-
 pub(crate) fn sorts(
     group: &Popovers,
     axes: Vec<SortAxis>,
     rank: impl Fn(&'static str, &mut App) + 'static,
     cx: &App,
-) -> AnyElement {
+) -> Tool {
     let theme = *cx.theme();
     let sorted = axes.iter().any(|axis| axis.order.is_some());
     let rank = Rc::new(rank);
 
-    Picker::icon(SORTS, group, "icons/arrow-up-down.svg")
+    let picker = Picker::icon(SORTS, group, "icons/arrow-up-down.svg")
         .tooltip("tool-sort")
         .sticky()
         .tint(match sorted {
@@ -69,17 +49,20 @@ pub(crate) fn sorts(
         .items(axes.into_iter().map(move |axis| {
             let key = axis.key;
             let rank = rank.clone();
-            let arrow = axis.order.map(|order| match order {
-                Sort::Ascending => "icons/chevron-up.svg",
-                Sort::Descending => "icons/chevron-down.svg",
-            });
+            let arrow = axis
+                .order
+                .filter(|_| axis.directed)
+                .map(|order| match order {
+                    Sort::Ascending => "icons/chevron-up.svg",
+                    Sort::Descending => "icons/chevron-down.svg",
+                });
 
             MenuItem::new(key, axis.label)
                 .selected(axis.order.is_some())
                 .when_some(arrow, MenuItem::icon)
                 .on_click(move |_, _, cx| rank(key, cx))
-        }))
-        .into_any_element()
+        }));
+    Tool::new(SORTS, picker)
 }
 
 pub(crate) fn filters(
@@ -88,7 +71,7 @@ pub(crate) fn filters(
     axes: Vec<Filter>,
     filter_fn: impl Fn(FilterChange, &mut App) + 'static,
     cx: &App,
-) -> AnyElement {
+) -> Tool {
     let theme = *cx.theme();
     let narrowed = axes.iter().any(|axis| axis.narrowed());
     let filter_fn = Rc::new(filter_fn);
@@ -113,20 +96,22 @@ pub(crate) fn filters(
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(eyebrow(axis.label.clone(), cx))
+                            .child(Label::new(axis.label.clone()).eyebrow())
                             .child(
-                                div()
-                                    .text_size(theme.text(Text::Small))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} - {}",
-                                        unit.say(axis.value.0),
-                                        unit.say(axis.value.1)
-                                    )),
+                                Label::new(format!(
+                                    "{} - {}",
+                                    unit.say(axis.value.0),
+                                    unit.say(axis.value.1)
+                                ))
+                                .spoken(gpui::SharedString::from(format!("{key}-range")))
+                                .text_size(theme.text(Text::Small))
+                                .text_color(theme.muted_foreground),
                             ),
                     )
                     .child(
                         RangeScrubber::new(&state, axis.share())
+                            .name(axis.label.clone())
+                            .values(unit.say(axis.value.0), unit.say(axis.value.1))
                             .stops(axis.stops())
                             .colors(theme.progress_bar, theme.muted, theme.foreground)
                             .on_change(move |share: &(f32, f32), _, cx| {
@@ -148,7 +133,7 @@ pub(crate) fn filters(
 
     let reset = filter_fn.clone();
 
-    Picker::icon(FILTERS, group, "icons/funnel.svg")
+    let picker = Picker::icon(FILTERS, group, "icons/funnel.svg")
         .tooltip("tool-filters")
         .sticky()
         .width(Picker::WIDE)
@@ -161,29 +146,31 @@ pub(crate) fn filters(
         .item(
             MenuItem::new("filters-reset", i18n::t!("filter-reset"))
                 .on_click(move |_, _, cx| reset(FilterChange::Reset, cx)),
-        )
-        .into_any_element()
+        );
+    Tool::new(FILTERS, picker)
 }
 
 pub(crate) fn views(
     group: &Popovers,
     mode: Mode,
     shift: impl Fn(Mode, &mut App) + 'static,
-) -> AnyElement {
+) -> Tool {
     let next = match mode {
         Mode::List => Mode::Grid,
         Mode::Grid => Mode::List,
     };
     let group = group.clone();
 
-    Button::new("view-toggle")
-        .icon(next.icon())
-        .tooltip(next.key())
-        .small()
-        .ghost()
-        .on_click(move |_, _, cx| {
-            group.close();
-            shift(next, cx);
-        })
-        .into_any_element()
+    Tool::new(
+        VIEWS,
+        Button::new(VIEWS)
+            .icon(next.icon())
+            .tooltip(next.key())
+            .small()
+            .ghost()
+            .on_click(move |_, _, cx| {
+                group.close();
+                shift(next, cx);
+            }),
+    )
 }

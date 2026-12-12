@@ -11,7 +11,7 @@ use gpui::http_client::{AsyncBody, HttpClient};
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 use i18n::t;
 use router::Destination;
-use state::{Outcome, PlaybackState, Repeat, Sonora, Toasts};
+use state::{Io, Outcome, PlaybackState, Repeat, Sonora, Toasts};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 #[cfg(any(target_os = "macos", windows))]
@@ -28,6 +28,8 @@ const COVER: u32 = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Show,
+    /// Show the window when it is hidden or minimized and hide it when it is visible.
+    Window,
     Song,
     Toggle,
     Previous,
@@ -87,12 +89,16 @@ impl Global for Installed {}
 
 /// Sets up the tray icon and its menu. Returns whether Sonora may keep running once its window
 /// closes, which it only does when the desktop has a tray to bring it back from.
-pub fn install(show: impl Fn(&mut App) + 'static, cx: &mut App) -> bool {
+pub fn install(
+    show: impl Fn(&mut App) + 'static,
+    toggle: impl Fn(&mut App) + 'static,
+    cx: &mut App,
+) -> bool {
     let (sender, receiver) = mpsc::unbounded_channel();
     let Some(icon) = Icon::new(sender) else {
         return false;
     };
-    let tray = cx.new(|cx| Tray::new(icon, receiver, show, cx));
+    let tray = cx.new(|cx| Tray::new(icon, receiver, show, toggle, cx));
     cx.set_global(Installed { _tray: tray });
     Icon::hosted()
 }
@@ -103,7 +109,7 @@ pub struct Tray {
     /// Whether the icon is in the tray now, which `place` compares against the setting.
     placed: bool,
     /// The cover the art below was loaded from, so a repeat of the same track loads nothing.
-    cover: Option<String>,
+    cover: Option<Arc<str>>,
     art: Option<Arc<Art>>,
     artwork: Option<Task<()>>,
     _events: Task<()>,
@@ -114,6 +120,7 @@ impl Tray {
         mut icon: Icon,
         mut receiver: UnboundedReceiver<Event>,
         show: impl Fn(&mut App) + 'static,
+        toggle: impl Fn(&mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let _events = cx.spawn(async move |this, cx| {
@@ -123,6 +130,7 @@ impl Tray {
                 }
                 cx.update(|cx| match event {
                     Event::Show => show(cx),
+                    Event::Window => toggle(cx),
                     Event::Song => {
                         show(cx);
                         open(cx);
@@ -151,6 +159,11 @@ impl Tray {
             .detach();
         let queue = Sonora::global(cx).queue.clone();
         cx.observe(&queue, |this, _, cx| this.publish(cx)).detach();
+        // the track of a device that is steered, a jam's host included, changes here and not in
+        // `Playback`
+        let devices = Sonora::global(cx).devices.clone();
+        cx.observe(&devices, |this, _, cx| this.publish(cx))
+            .detach();
         // only `place` here: settings notifies on every window move, and rebuilding `Shown`
         // allocates the caption and clones the cover each time
         let settings = Sonora::global(cx).settings.clone();
@@ -220,8 +233,8 @@ impl Tray {
         let cover = Sonora::global(cx)
             .playback
             .read(cx)
-            .track()
-            .and_then(|track| track.cover.clone());
+            .shown_track(cx)
+            .and_then(|track| track.cover);
         if cover == self.cover {
             return;
         }
@@ -230,15 +243,16 @@ impl Tray {
         self.art = None;
         // only the tray menu draws the cover, so an icon that is out of the tray fetches none
         self.artwork = match self.placed {
-            true => cover.map(|cover| self.load(cover, cx)),
+            true => cover.map(|cover| self.load(cover.to_string(), cx)),
             false => None,
         };
     }
 
     fn load(&self, cover: String, cx: &mut Context<Self>) -> Task<()> {
         let http = cx.http_client();
+        let io = Io::global(cx);
         cx.spawn(async move |this, cx| {
-            let art = match cx.background_spawn(art(cover, http)).await {
+            let art = match cx.background_spawn(art(cover, http, io)).await {
                 Ok(art) => art,
                 Err(error) => return log::warn!("tray: cannot draw the cover: {error:#}"),
             };
@@ -254,20 +268,32 @@ impl Tray {
 /// Opens the song page of whatever is playing. A track without an id is not an error: the caption
 /// row is only enabled when there is one.
 fn open(cx: &mut App) {
-    let playing = Sonora::global(cx).playback.read(cx).track();
-    let Some(id) = playing.and_then(|track| track.id.clone()) else {
+    let playing = Sonora::global(cx).playback.read(cx).shown_track(cx);
+    let Some(id) = playing.and_then(|track| track.id) else {
         return;
     };
-    router::navigate(Destination::Song(id.into()), cx);
+    router::navigate(Destination::Song(id.to_string().into()), cx);
 }
 
 /// Reads a cover, over http or from the disk, and scales it down to a menu row. An unreadable
 /// cover leaves the caption on its own rather than holding up the rest of the menu.
-async fn art(cover: String, http: Arc<dyn HttpClient>) -> Result<Art> {
-    let bytes = match cover.starts_with("http://") || cover.starts_with("https://") {
-        true => fetch(&http, &cover).await?,
-        false => {
-            let path = cover.strip_prefix("file://").unwrap_or(&cover);
+async fn art(cover: String, http: Arc<dyn HttpClient>, io: Io) -> Result<Art> {
+    let fetched = match cover.starts_with("http://") || cover.starts_with("https://") {
+        true => Some(fetch(&http, &cover).await?),
+        false => None,
+    };
+    io.spawn_blocking(move || thumbnail(&cover, fetched))
+        .await
+        .context("cannot draw the cover")?
+}
+
+/// Scales a cover to fit a menu row and reads it from disk if needed.
+/// Call it on a blocking thread for disk I/O and decoding.
+fn thumbnail(cover: &str, fetched: Option<Vec<u8>>) -> Result<Art> {
+    let bytes = match fetched {
+        Some(bytes) => bytes,
+        None => {
+            let path = cover.strip_prefix("file://").unwrap_or(cover);
             std::fs::read(path).context("cannot read the cover")?
         }
     };
@@ -305,11 +331,15 @@ async fn fetch(http: &Arc<dyn HttpClient>, url: &str) -> Result<Vec<u8>> {
 
 fn shown(artwork: Option<Arc<Art>>, cx: &App) -> Shown {
     let playback = Sonora::global(cx).playback.read(cx);
-    let playing = matches!(
-        playback.state(),
-        PlaybackState::Playing | PlaybackState::Loading
-    );
-    let caption = match playback.track() {
+    let playing = match playback.steered(cx) {
+        Some(remote) => remote.state.playing,
+        None => matches!(
+            playback.state(),
+            PlaybackState::Playing | PlaybackState::Loading
+        ),
+    };
+    let track = playback.shown_track(cx);
+    let caption = match &track {
         Some(track) => {
             let full = match track.artists.is_empty() {
                 true => track.name.clone(),
@@ -319,7 +349,7 @@ fn shown(artwork: Option<Arc<Art>>, cx: &App) -> Shown {
         }
         None => t!("player-nothing-playing").to_string(),
     };
-    let song = playback.track().is_some_and(|track| track.id.is_some());
+    let song = track.is_some_and(|track| track.id.is_some());
     let shuffle_on = Sonora::global(cx).queue.read(cx).shuffle();
     let repeat_on = playback.repeat() != Repeat::Off;
     Shown {

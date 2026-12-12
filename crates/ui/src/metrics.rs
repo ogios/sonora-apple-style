@@ -1,25 +1,14 @@
-use gpui::{App, FontWeight, Pixels, SharedString, Styled, TextRun, Window, px};
-
-use crate::glass::liquid;
-use crate::theme::ActiveTheme as _;
+use gpui::{Pixels, SharedString, TextRun, Window, px};
 use i18n::t;
 
-const HEADER: f32 = 0.75;
-/// How much taller a table row and a control stand under Liquid Glass, and the page margin
-/// there.
 const ROOMY_ROW: Pixels = px(12.);
 const ROOMY_THUMB: Pixels = px(8.);
 const ROOMY_CONTROL: Pixels = px(2.);
 const ROOMY_CONTROL_SMALL: Pixels = px(4.);
 const ROOMY_INSET: Pixels = px(32.);
-/// How much more room a button keeps around its label and icon under Liquid Glass.
-const ROOMY_BUTTON: f32 = 1.5;
-const ROOMY_BUTTON_GAP: f32 = 1.34;
-/// Under Liquid Glass the title bar's controls stand inside the top of the content sheet: the
-/// bar keeps this much above a control, the sheet's gap from the window's top plus the room
-/// inside its edge, and this much below it.
-pub const BAR_ABOVE: Pixels = px(22.);
-pub const BAR_BELOW: Pixels = px(8.);
+const HEADER: f32 = 0.75;
+/// The text size the metrics below are drawn at. Another size scales each by its share of this.
+const DESIGN: f32 = 14.;
 
 pub const LEADING: f32 = 1.25;
 
@@ -71,9 +60,64 @@ impl Rounding {
     }
 }
 
+/// How tall table rows stand, as a share of the height the text alone asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowSize {
+    Compact,
+    #[default]
+    Regular,
+    Spacious,
+}
+
+impl RowSize {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Regular, Self::Spacious];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Regular => "regular",
+            Self::Spacious => "spacious",
+        }
+    }
+
+    pub fn label(self) -> SharedString {
+        match self {
+            Self::Compact => t!("row-size-compact"),
+            Self::Regular => t!("row-size-regular"),
+            Self::Spacious => t!("row-size-spacious"),
+        }
+    }
+
+    /// Reads a saved id, keeping the regular height for a missing or unknown one.
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "compact" => Self::Compact,
+            "spacious" => Self::Spacious,
+            _ => Self::Regular,
+        }
+    }
+
+    fn scale(self) -> f32 {
+        match self {
+            Self::Compact => 1.,
+            Self::Regular => 1.1,
+            Self::Spacious => 1.2,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Metrics {
     pub row: Pixels,
+    /// A table row, as tall as the chosen `RowSize` makes it.
+    pub table_row: Pixels,
+    /// A table row that stacks a second line under its title, a little taller than `table_row`.
+    pub table_stack: Pixels,
+    /// The cover in a table row, which follows the text size the way the rows do.
+    pub table_thumb: Pixels,
+    /// Whether table rows leave room for a second line under the title. Compact rows do not, so
+    /// a table keeps a folding column as an ordinary one instead.
+    pub stacks: bool,
     pub header: Pixels,
     pub pad: Pixels,
     pub inset: Pixels,
@@ -85,61 +129,67 @@ pub struct Metrics {
     pub list_row: Pixels,
     pub thumb: Pixels,
     pub cover: Pixels,
-    /// The room a button keeps between its border and its label or icon, side to side, for a
-    /// regular and a small button, and between its icon and label.
-    pub button_inset: Pixels,
-    pub button_inset_small: Pixels,
-    pub button_gap: Pixels,
+    /// The widest a page grows, its side insets included. A wider content area centres the
+    /// page and gives what is left to its side margins.
+    pub page: Pixels,
 }
 
 impl Default for Metrics {
     fn default() -> Self {
-        Self::new(px(14.))
+        Self::new(px(14.), RowSize::default())
     }
 }
 
 impl Metrics {
-    pub fn new(base: Pixels) -> Self {
-        let text = base / px(1.);
-        let roomy = |step: f32, lines: f32| px(step.max((text * lines).round()));
-        let row = roomy(42., 2.4);
-
-        Self {
-            row,
-            header: px((row / px(1.) * HEADER).round()),
-            pad: px(8.),
-            inset: px(24.),
-            control: roomy(32., 2.),
-            control_small: roomy(26., 1.7),
-            field: roomy(40., 2.6),
-            title_bar: roomy(36., 2.4),
-            player_bar: roomy(76., 5.),
-            list_row: roomy(52., 3.2),
-            thumb: px(34.),
-            cover: px(140.),
-            button_inset: px(12.),
-            button_inset_small: px(8.),
-            button_gap: px(6.),
-        }
-    }
-
-    /// The roomier measures Liquid Glass lays the app out in, Cider's: taller table rows with
-    /// larger artwork, taller controls, and wider page margins, so nothing feels cramped.
-    pub fn roomy(self) -> Self {
+    /// Leave the compact row choice alone while making space for larger covers on glass.
+    pub fn roomy(self, rows: RowSize) -> Self {
         let row = self.row + ROOMY_ROW;
-
+        let extra = match rows {
+            RowSize::Compact => Pixels::ZERO,
+            _ => ROOMY_ROW,
+        };
         Self {
             row,
+            table_row: self.table_row + extra,
+            table_stack: self.table_stack + extra,
+            table_thumb: self.table_thumb + extra.min(ROOMY_THUMB),
             header: px((row / px(1.) * HEADER).round()),
             inset: self.inset.max(ROOMY_INSET),
             control: self.control + ROOMY_CONTROL,
             control_small: self.control_small + ROOMY_CONTROL_SMALL,
             thumb: self.thumb + ROOMY_THUMB,
-            title_bar: self.control + ROOMY_CONTROL + BAR_ABOVE + BAR_BELOW,
-            button_inset: self.button_inset * ROOMY_BUTTON,
-            button_inset_small: self.button_inset_small * ROOMY_BUTTON,
-            button_gap: self.button_gap * ROOMY_BUTTON_GAP,
+            title_bar: self.title_bar + self.pad * 2.,
             ..self
+        }
+    }
+
+    /// Table rows and their covers follow the text size both ways, so a smaller text packs a
+    /// table tighter. Everything else keeps its size and only grows once the text would no
+    /// longer fit it.
+    pub fn new(base: Pixels, rows: RowSize) -> Self {
+        let text = base / px(1.);
+        let zoom = |design: f32| px((design * text / DESIGN).round());
+        let roomy = |step: f32, lines: f32| px(step.max((text * lines).round()));
+        let row = roomy(42., 2.4);
+
+        Self {
+            row,
+            table_row: zoom(42. * rows.scale()),
+            table_stack: zoom(47. * rows.scale()),
+            table_thumb: zoom(36.),
+            stacks: rows != RowSize::Compact,
+            header: px((row / px(1.) * HEADER).round()),
+            pad: px(8.),
+            inset: px(24.),
+            control: roomy(32., 2.),
+            control_small: roomy(26., 1.7),
+            field: roomy(36., 2.6),
+            title_bar: roomy(36., 2.4),
+            player_bar: roomy(76., 5.),
+            list_row: roomy(52., 3.2),
+            thumb: px(34.),
+            cover: px(140.),
+            page: px(1280.),
         }
     }
 }
@@ -150,6 +200,8 @@ pub enum Text {
     Small,
     Label,
     Body,
+    /// A dialog's title.
+    Heading,
     Large,
     Title,
     Display,
@@ -162,119 +214,13 @@ impl Text {
             Self::Small => 0.85,
             Self::Label => 0.92,
             Self::Body => 1.,
+            Self::Heading => 1.15,
             Self::Large => 1.38,
             Self::Title => 1.69,
             Self::Display => 2.15,
         }
     }
 }
-
-/// The size Material 3 sets its body-medium role in, which the type scale is anchored to: that
-/// role takes the user's font size and every other role scales with it.
-const TYPE_ANCHOR: f32 = 14.;
-
-/// Material 3's type scale: fifteen roles in five families, each with its own size, line height
-/// and weight, laid out at the user's font size where body-medium stands at 14 / 20. Sizes and
-/// line heights keep Material's proportions. Weights keep Cider's: display and headline roles
-/// stand bold where Material sets them regular, so page and section titles read as Cider's do.
-/// Material's letter spacing is left out, as text here cannot be tracked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Type {
-    DisplayLarge,
-    DisplayMedium,
-    DisplaySmall,
-    HeadlineLarge,
-    HeadlineMedium,
-    HeadlineSmall,
-    TitleLarge,
-    TitleMedium,
-    TitleSmall,
-    BodyLarge,
-    BodyMedium,
-    BodySmall,
-    LabelLarge,
-    LabelMedium,
-    LabelSmall,
-}
-
-impl Type {
-    /// The role's size and line height at the anchor, in Material's own pixels.
-    fn spec(self) -> (f32, f32) {
-        match self {
-            Self::DisplayLarge => (57., 64.),
-            Self::DisplayMedium => (45., 52.),
-            Self::DisplaySmall => (36., 44.),
-            Self::HeadlineLarge => (32., 40.),
-            Self::HeadlineMedium => (28., 36.),
-            Self::HeadlineSmall => (24., 32.),
-            Self::TitleLarge => (22., 28.),
-            Self::TitleMedium => (16., 24.),
-            Self::TitleSmall => (14., 20.),
-            Self::BodyLarge => (16., 24.),
-            Self::BodyMedium => (14., 20.),
-            Self::BodySmall => (12., 16.),
-            Self::LabelLarge => (14., 20.),
-            Self::LabelMedium => (12., 16.),
-            Self::LabelSmall => (11., 16.),
-        }
-    }
-
-    /// The role's size at `base`, the user's font size.
-    pub fn size(self, base: Pixels) -> Pixels {
-        px((base / px(1.) * self.spec().0 / TYPE_ANCHOR).round())
-    }
-
-    /// The role's line height at `base`, the user's font size.
-    pub fn line(self, base: Pixels) -> Pixels {
-        px((base / px(1.) * self.spec().1 / TYPE_ANCHOR).round())
-    }
-
-    pub fn weight(self) -> FontWeight {
-        match self {
-            Self::DisplayLarge
-            | Self::DisplayMedium
-            | Self::DisplaySmall
-            | Self::HeadlineLarge
-            | Self::HeadlineMedium
-            | Self::HeadlineSmall => FontWeight::BOLD,
-            Self::TitleLarge => FontWeight::SEMIBOLD,
-            Self::TitleMedium | Self::TitleSmall => FontWeight::MEDIUM,
-            Self::BodyLarge | Self::BodyMedium | Self::BodySmall => FontWeight::NORMAL,
-            Self::LabelLarge | Self::LabelMedium | Self::LabelSmall => FontWeight::MEDIUM,
-        }
-    }
-}
-
-/// Sets an element's text in one role of the [`Type`] scale. The scale is part of the Liquid
-/// Glass look: with it off, text keeps the sizes it was given before, so the flat look stands
-/// as it was.
-pub trait Typeset: Styled + Sized {
-    /// Sets this element's text size, line height and weight to `role`'s at the user's font
-    /// size. A weight set after it wins, for a role that needs to stand out further.
-    fn typeset(self, role: Type, cx: &App) -> Self {
-        let base = cx.theme().font_size;
-        match liquid(cx) {
-            true => self
-                .text_size(role.size(base))
-                .line_height(role.line(base))
-                .font_weight(role.weight()),
-            false => self,
-        }
-    }
-
-    /// Sets this element's text size and weight to `role`'s but leaves its line height, for
-    /// text centred in a row of fixed height, as a table cell's is.
-    fn typeset_inline(self, role: Type, cx: &App) -> Self {
-        match liquid(cx) {
-            true => self
-                .text_size(role.size(cx.theme().font_size))
-                .font_weight(role.weight()),
-            false => self,
-        }
-    }
-}
-
-impl<E: Styled + Sized> Typeset for E {}
 
 const INSET: f32 = 0.25;
 const BORDER: Pixels = px(1.);
@@ -284,6 +230,7 @@ pub fn snapped(value: Pixels, window: &Window) -> Pixels {
     px((value / px(1.) * scale).round() / scale)
 }
 
+/// How wide `text` sets in the window's current text style, on one line.
 pub fn text_width(text: impl Into<SharedString>, window: &Window) -> Pixels {
     let text = text.into();
     if text.is_empty() {
@@ -307,6 +254,11 @@ pub fn text_width(text: impl Into<SharedString>, window: &Window) -> Pixels {
         .width
 }
 
+/// The corner radius for something set `p_1` inside a hairline-bordered container rounded at
+/// `radius`, so the two corners stay concentric. The padding and border are snapped to device
+/// pixels the way the layout snaps them, or a quarter rem that falls on a half pixel leaves the
+/// inner corner half a pixel too sharp.
 pub fn tucked(radius: Pixels, window: &Window) -> Pixels {
-    (radius - window.rem_size() * INSET - BORDER).max(Pixels::ZERO)
+    let inset = window.pixel_snap(window.rem_size() * INSET) + window.pixel_snap(BORDER);
+    (radius - inset).max(Pixels::ZERO)
 }

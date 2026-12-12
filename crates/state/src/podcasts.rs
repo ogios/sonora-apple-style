@@ -112,10 +112,12 @@ impl Podcasts {
 
     /// Loads one tab without blocking the others; a failed continuation preserves its earlier rows.
     fn load_page(&mut self, scope: PodcastScope, offset: usize, cx: &mut Context<Self>) {
-        if !self.session.read(cx).capabilities().podcasts {
-            return;
-        }
-        let Some(client) = self.session.read(cx).client() else {
+        let Some(client) = self
+            .session
+            .read(cx)
+            .features_of(crate::Shelf::Streaming)
+            .get::<dyn music::features::Podcasts>()
+        else {
             return;
         };
         let collection = &mut self.collections[scope.index()];
@@ -140,7 +142,7 @@ impl Podcasts {
                     Ok(page) => {
                         collection.total = Some(page.total);
                         collection.next_offset = page.next_offset;
-                        let mut podcasts: HashSet<String> = collection
+                        let mut podcasts: HashSet<_> = collection
                             .podcasts
                             .iter()
                             .map(|item| item.id.clone())
@@ -150,7 +152,7 @@ impl Podcasts {
                                 .into_iter()
                                 .filter(|item| podcasts.insert(item.id.clone())),
                         );
-                        let mut tracks: HashSet<String> = collection
+                        let mut tracks: HashSet<_> = collection
                             .tracks
                             .iter()
                             .filter_map(|track| track.id.clone())
@@ -253,13 +255,18 @@ impl PodcastDetail {
 
     /// Fetches the first page with its metadata, or appends one continuation page.
     fn load(&mut self, offset: usize, cx: &mut Context<Self>) {
-        if self.loading || !self.session.read(cx).capabilities().podcasts {
+        if self.loading {
             return;
         }
         let Some(id) = self.id.clone() else {
             return;
         };
-        let Some(client) = self.session.read(cx).client() else {
+        let Some(client) = self
+            .session
+            .read(cx)
+            .features_of(crate::Shelf::Streaming)
+            .get::<dyn music::features::Podcasts>()
+        else {
             return;
         };
         self.loading = true;
@@ -285,7 +292,7 @@ impl PodcastDetail {
                             this.podcast = Some(podcast);
                         }
                         this.next_offset = page.next_offset;
-                        let mut seen: HashSet<String> = this
+                        let mut seen: HashSet<_> = this
                             .tracks
                             .iter()
                             .filter_map(|track| track.id.clone())

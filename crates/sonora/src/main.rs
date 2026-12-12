@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+#[cfg(windows)]
+mod app_icon;
+#[macro_use]
 mod assets;
+mod console;
 mod dock;
 #[cfg(target_os = "macos")]
 mod gestures;
@@ -12,12 +16,17 @@ mod single;
 #[cfg(windows)]
 mod thumbbar;
 mod tray;
+#[cfg(windows)]
+mod window_title;
+#[cfg(target_os = "linux")]
+mod x11_icon;
 
 use std::path::PathBuf;
-use std::process::exit;
+use std::process::{ExitCode, exit};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cli::commands::CommandType;
 use gpui::{
     App, AppContext as _, Bounds, Pixels, QuitMode, Size, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
@@ -34,11 +43,24 @@ const LEAST_SIZE: Size<Pixels> = size(px(480.), px(400.));
 const FIRST_SIZE: Size<Pixels> = size(px(920.), px(640.));
 /// Some file managers launch a fresh process per selected file instead of one with every path,
 /// so a multi-file "Open With" arrives here as several single-file hand-offs within milliseconds
-/// of each other. This is how long to wait for the burst to go quiet before acting on it, so
-/// they land as one batch instead of racing each other into the engine one at a time.
+/// of each other. The first one plays at once and the rest join its queue. This is how long the
+/// burst has to stay quiet before it's considered over, so every file lands in one queue
+/// instead of racing the others in.
 const OPEN_COALESCE: Duration = Duration::from_millis(250);
+/// What makes a smaller copy of a cover from each provider's image server. Each answers only for
+/// the urls its own provider hands out, so at most one of them rewrites any url.
+const THUMBNAILS: [fn(&str, u32) -> Option<String>; 8] = [
+    spotify::SpotifyProvider::thumbnail_at,
+    apple::AppleProvider::thumbnail_at,
+    youtube::YouTubeProvider::thumbnail_at,
+    tidal::TidalProvider::thumbnail_at,
+    deezer::DeezerProvider::thumbnail_at,
+    jellyfin::JellyfinProvider::thumbnail_at,
+    plex::PlexProvider::thumbnail_at,
+    subsonic::SubsonicProvider::thumbnail_at,
+];
 
-fn main() {
+fn main() -> ExitCode {
     memory::tune();
     if let Some(code) = webview::probed() {
         exit(code);
@@ -51,23 +73,44 @@ fn main() {
             log::error!("widevine: the cdm host failed: {error:#}");
             exit(1);
         }
-        return;
+        return ExitCode::SUCCESS;
     }
+    // A command for the running Sonora is sent and answered here, without a log file, a
+    // runtime or a window. Older macOS adds a `-psn_` argument to a Finder launch.
+    let args = std::env::args_os()
+        .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"))
+        .collect();
+    let command = cli::parse(args, state::version());
+    if !matches!(command, Ok(CommandType::Launch(_))) {
+        console::attach();
+    }
+    let args = match command {
+        Ok(CommandType::Launch(items)) => items,
+        Ok(CommandType::Local(local)) => return cli::local(local),
+        Ok(CommandType::Remote(request, format)) => {
+            return match single::connect(request.streams()) {
+                Ok(mut stream) => cli::run(&mut stream, &request, format),
+                Err(_) => cli::not_running(),
+            };
+        }
+        Err(refusal) => return refusal.exit(),
+    };
     logging::init();
 
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .collect();
     let (sender, mut links) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
-    match single::claim(&args, sender.clone()) {
-        single::Instance::First => {}
-        single::Instance::Running => return,
+    let (asked, mut commands) = tokio::sync::mpsc::unbounded_channel::<single::Asked>();
+    let _socket = match single::claim(&args, sender.clone(), asked) {
+        single::Instance::First(socket) => socket,
+        single::Instance::Running => return ExitCode::SUCCESS,
         single::Instance::Failed => exit(1),
+    };
+    // Only the instance that owns the socket may replace Sonora, never a hand-off to one that runs.
+    if state::start_staged(!args.is_empty()) {
+        return ExitCode::SUCCESS;
     }
-    // Two rustls backends are compiled in: librespot, oauth2 and ytmusic still ask for ring,
-    // while reqwest 0.13 and opensubsonic ask for aws-lc-rs. rustls refuses to guess between
-    // them, so one is picked here. A second install only means another crate got there first.
+    // reqwest is built without a crypto provider, so a client built before this line panics.
+    // Every client uses ring from here on. A second install only means another crate got there
+    // first.
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -76,7 +119,7 @@ fn main() {
         Ok(io) => io,
         Err(error) => {
             eprintln!("sonora: cannot start runtime: {error:#}");
-            return;
+            return ExitCode::FAILURE;
         }
     };
 
@@ -90,38 +133,49 @@ fn main() {
     app.on_reopen(show_window);
 
     app.run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        dock::install_icon();
         if let Err(error) = assets::Assets.load_fonts(cx) {
             log::error!("sonora: cannot load bundled fonts: {error:#}");
         }
 
         let database = storage::Database::standard();
+        let spotify = Arc::new(
+            spotify::SpotifyProvider::from_env()
+                .with_browser_confirmation(|| i18n::t!("login-browser-confirmed").to_string()),
+        );
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
-            Arc::new(music::spotify::SpotifyProvider::from_env()),
-            Arc::new(music::apple::AppleProvider::new()),
-            Arc::new(music::youtube::YouTubeProvider::new()),
-            Arc::new(music::subsonic::SubsonicProvider::new()),
-            Arc::new(music::deezer::DeezerProvider::new()),
-            Arc::new(music::tidal::TidalProvider::new()),
-            Arc::new(music::netease::NetEaseProvider::new()),
+            Arc::new(youtube::YouTubeProvider::new()),
+            Arc::new(netease::NetEaseProvider::new()),
+            spotify.clone(),
+            Arc::new(apple::AppleProvider::new()),
+            Arc::new(tidal::TidalProvider::new()),
+            Arc::new(deezer::DeezerProvider::new()),
+            Arc::new(jellyfin::JellyfinProvider::new()),
+            Arc::new(plex::PlexProvider::new()),
+            Arc::new(subsonic::SubsonicProvider::new()),
+            Arc::new(soundcloud::SoundCloudProvider::new()),
         ];
-        let local_provider: Arc<dyn music::MusicProvider> =
-            Arc::new(music::local::LocalProvider::new(
-                dirs::cache_dir()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("sonora"),
-                database.clone(),
-                storage::Cache::standard(),
-            ));
+        let local_provider: Arc<dyn music::MusicProvider> = Arc::new(local::LocalProvider::new(
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("sonora"),
+            database.clone(),
+            storage::Cache::standard(),
+        ));
+        let lyrics_http = music::tls::client();
         let lyrics: Vec<Arc<dyn LyricsProvider>> = vec![
-            Arc::new(music::local::LocalLyrics),
-            Arc::new(music::subsonic::SubsonicLyrics::new()),
-            Arc::new(music::spotify::SpotifyLyrics::from_env()),
-            Arc::new(music::youtube::YouTubeLyrics::new()),
-            Arc::new(music::binimum::Binimum::new()),
-            Arc::new(music::musixmatch::Musixmatch::new()),
-            Arc::new(music::lrclib::LrcLib::new()),
-            Arc::new(music::kugou::Kugou::new()),
-            Arc::new(music::netease::NetEase::new()),
+            Arc::new(local::LocalLyrics),
+            Arc::new(subsonic::SubsonicLyrics::new()),
+            Arc::new(jellyfin::JellyfinLyrics::new()),
+            Arc::new(plex::PlexLyrics::new()),
+            Arc::new(spotify.lyrics()),
+            Arc::new(youtube::YouTubeLyrics::new()),
+            Arc::new(lyric_sources::lrcred::LrcRed::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::unison::Unison::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::lrclib::LrcLib::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::kugou::Kugou::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::netease::NetEase::new(lyrics_http)),
         ];
         state::init(cx, io, database, providers, local_provider, lyrics);
         #[cfg(target_os = "windows")]
@@ -162,8 +216,9 @@ fn main() {
                 .update(cx, |settings, cx| settings.set_system_theme(reported, cx));
         }
         ui::Theme::init(look, &overrides, cx);
+        ui::set_artwork_variants(thumbnail_at, cx);
 
-        let lingers = tray::install(show_window, cx);
+        let lingers = tray::install(show_window, toggle_window, cx);
         if lingers {
             cx.set_quit_mode(QuitMode::Explicit);
         }
@@ -191,14 +246,23 @@ fn main() {
             sender.send(args.clone()).ok();
         }
 
+        // Commands skip the open batching, since nothing arrives in bursts there.
+        let control = Sonora::global(cx).control.clone();
+        cx.spawn(async move |cx| {
+            while let Some(asked) = commands.recv().await {
+                control.update(cx, |control, cx| match asked {
+                    single::Asked::Once(request, reply) => control.answer(request, reply, cx),
+                    single::Asked::Watch(watch, sink) => control.watch(watch, sink, cx),
+                });
+            }
+        })
+        .detach();
+
         cx.spawn(async move |cx| {
             let mut pending: Vec<String> = Vec::new();
-            loop {
-                match links.recv().await {
-                    Some(items) => pending.extend(items),
-                    None => break,
-                }
-                // Drain whatever else arrives in the same burst before acting on any of it.
+            while let Some(items) = links.recv().await {
+                // The first hand-off acts at once, the rest of the burst joins the queue.
+                cx.update(|cx| follow(&items, false, cx));
                 loop {
                     cx.background_executor().timer(OPEN_COALESCE).await;
                     let mut more = false;
@@ -209,43 +273,59 @@ fn main() {
                     if !more {
                         break;
                     }
+                    let batch = std::mem::take(&mut pending);
+                    cx.update(|cx| follow(&batch, true, cx));
                 }
-                let batch = std::mem::take(&mut pending);
-                cx.update(|cx| follow(&batch, cx));
             }
         })
         .detach();
 
         cx.activate(true);
     });
+    ExitCode::SUCCESS
 }
 
 /// Opens what a launch or a hand-off passed: a provider's link opens on that provider, and
-/// anything else is read as a file to play. An address no provider knows is refused with a
-/// toast rather than tried as a file.
-fn follow(items: &[String], cx: &mut App) {
-    show_window(cx);
+/// anything else is read as a file to play. The first batch of an open starts playing at once,
+/// later batches of the same open join its queue. An address no provider knows is refused with
+/// a toast rather than tried as a file.
+fn follow(items: &[String], tail: bool, cx: &mut App) {
+    if !tail {
+        show_window(cx);
+    }
     let links = Sonora::global(cx).links.clone();
     let mut paths: Vec<PathBuf> = Vec::new();
     for item in items {
         if links.update(cx, |links, cx| links.open(item, cx)) {
             continue;
         }
-        match is_address(item) {
+        match cli::item::is_address(item) {
             true => Toasts::show(Outcome::Failed, "toast-link-unreadable", cx),
-            false => paths.extend(local_path_from_arg(item)),
+            false => paths.push(cli::item::local_path(item)),
         }
+    }
+    if !tail
+        && !paths.is_empty()
+        && Sonora::global(cx)
+            .settings
+            .read(cx)
+            .now_playing_on_file_open()
+    {
+        router::navigate(Destination::Fullscreen, cx);
     }
     if !paths.is_empty() {
         let playback = Sonora::global(cx).playback.clone();
-        playback.update(cx, |playback, cx| playback.open_paths(paths, cx));
+        playback.update(cx, |playback, cx| playback.open_paths(paths, tail, cx));
     }
 }
 
-/// Whether a launch argument is an address rather than a path, so one no provider reads is
-/// never tried as a file.
-fn is_address(item: &str) -> bool {
-    !item.starts_with("file://") && (item.contains("://") || item.starts_with("spotify:"))
+/// The smallest copy of `cover` its provider's image server holds that still covers `edge`
+/// physical pixels, so a 48 pixel row never downloads the art a page header shows. `None` keeps
+/// the url as it is.
+fn thumbnail_at(cover: &str, edge: u32) -> Option<String> {
+    THUMBNAILS
+        .iter()
+        .find_map(|thumbnail| thumbnail(cover, edge))
 }
 
 /// The page a link opens on, for the kinds of link that open a page.
@@ -258,58 +338,6 @@ fn destination(linked: &Linked) -> Option<Destination> {
         Linked::User(id) => Some(Destination::User(id.clone().into())),
         Linked::Jam(_) | Linked::Short => None,
     }
-}
-
-/// A bare filesystem path, or a `file://` URI decoded back into one — the two shapes an "Open
-/// With" launch or drop hands us across platforms.
-fn local_path_from_arg(arg: &str) -> Option<PathBuf> {
-    match arg.strip_prefix("file://") {
-        Some(rest) => Some(PathBuf::from(file_uri_path(rest))),
-        None => Some(PathBuf::from(arg)),
-    }
-}
-
-/// A `file://` URI body turned into a filesystem path. Windows `file:///C:/…`
-/// keeps a slash in front of the drive, which is not a path the OS will open.
-fn file_uri_path(rest: &str) -> String {
-    let decoded = percent_decode(rest);
-    let path = decoded
-        .strip_prefix("localhost")
-        .or_else(|| decoded.strip_prefix("LOCALHOST"))
-        .unwrap_or(decoded.as_str());
-    #[cfg(windows)]
-    {
-        if let Some(drive) = path.strip_prefix('/')
-            && drive
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-            && drive.as_bytes().get(1) == Some(&b':')
-        {
-            return drive.to_owned();
-        }
-    }
-    path.to_owned()
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn show_window(cx: &mut App) {
@@ -327,32 +355,64 @@ fn show_window(cx: &mut App) {
     cx.activate(true);
 }
 
+/// What a tray click does to the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowAction {
+    Show,
+    Hide,
+}
+
+/// Shows the window when it is hidden, minimized or closed, and hides it when it is visible.
+fn toggle_window(cx: &mut App) {
+    let visible = cx
+        .windows()
+        .first()
+        .and_then(|window| window.update(cx, |_, window, _| window.is_visible()).ok());
+    match window_action(visible) {
+        WindowAction::Show => reveal_window(visible, cx),
+        WindowAction::Hide => hide_window(cx),
+    }
+}
+
+/// Brings the window back from the tray. Linux reopens a window that is there but hidden, since a
+/// Wayland compositor raises a window only for an activation token the tray never hands over.
+fn reveal_window(visible: Option<bool>, cx: &mut App) {
+    if cfg!(target_os = "linux") && visible == Some(false) {
+        hide_window(cx);
+    }
+    show_window(cx);
+}
+
+/// Linux closes the window into the tray, since a Wayland compositor may not minimize at all.
+#[cfg(target_os = "linux")]
+fn hide_window(cx: &mut App) {
+    actions::hide_to_tray(cx);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hide_window(cx: &mut App) {
+    if let Some(window) = cx.windows().first() {
+        window
+            .update(cx, |_, window, _| window.minimize_window())
+            .ok();
+    }
+}
+
+/// Picks the action from whether the window is visible, `None` when there is no window.
+fn window_action(visible: Option<bool>) -> WindowAction {
+    match visible {
+        Some(true) => WindowAction::Hide,
+        Some(false) | None => WindowAction::Show,
+    }
+}
+
 fn open_window(cx: &mut App) {
     let Sonora {
         session,
-        cover: _,
-        devices: _,
-        downloads: _,
-        drm: _,
-        equalizer: _,
         library,
-        links: _,
-        history: _,
-        lyrics: _,
-        network: _,
-        outputs: _,
-        pins: _,
         playback,
-        potoken: _,
         queue,
-        requirements: _,
-        scan: _,
-        scrobbling: _,
-        settings: _,
-        signal: _,
-        updates: _,
-        usage: _,
-        wake: _,
+        ..
     } = Sonora::global(cx);
     let (session, library, playback, queue) = (
         session.clone(),
@@ -370,7 +430,8 @@ fn open_window(cx: &mut App) {
         });
 
     let settings = Sonora::global(cx).settings.read(cx);
-    let saver = settings.saver();
+    let battery_saver = settings.battery_saver();
+    let frame_cap = settings.frame_cap();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let decorations = settings.window_decorations();
     #[cfg(target_os = "macos")]
@@ -380,7 +441,7 @@ fn open_window(cx: &mut App) {
     let look = settings.look();
     let background = ui::backdrop(look.blur_window, look.transparent);
 
-    cx.open_window(
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(placement),
             display_id,
@@ -390,17 +451,22 @@ fn open_window(cx: &mut App) {
                 appears_transparent: true,
                 traffic_light_position: Some(traffic_lights),
             }),
-            inactive_frame_interval: saver.interval(),
+            frame_interval: frame_cap,
+            inactive_frame_interval: battery_saver,
+            // Low Power Mode and power-saver profiles would otherwise cap every frame at 30 fps.
+            low_power_frame_interval: None,
             is_movable: true,
             is_resizable: true,
             app_owns_titlebar_drag: true,
-            app_id: Some("sonora".into()),
+            app_id: Some(assets::app_id().into()),
             window_min_size: Some(LEAST_SIZE),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             window_decorations: Some(decorations),
             ..Default::default()
         },
         |window, cx| {
+            #[cfg(target_os = "linux")]
+            x11_icon::install(window);
             window.set_rem_size(cx.theme().font_size);
             #[cfg(target_os = "windows")]
             set_corner_preference(
@@ -411,13 +477,18 @@ fn open_window(cx: &mut App) {
             state::attach_remote(handle, cx);
             #[cfg(windows)]
             if let Some(handle) = handle {
+                app_icon::install(handle);
                 thumbbar::install(window.window_handle().window_id(), handle, cx);
             }
+            #[cfg(windows)]
+            window_title::install(window.window_handle(), cx);
             state::remember_window(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))
         },
-    )
-    .expect("failed to open window");
+    );
+    // gpui opens the window on the app's next turn, and Sonora cannot run without it.
+    cx.spawn(async move |_| opening.await.expect("failed to open window"))
+        .detach();
 }
 
 // DWM only offers two rounded presets (no arbitrary radius), so the four `Rounding` choices
@@ -623,9 +694,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_percent_before_a_multibyte_letter_stays_in_the_path() {
-        assert_eq!(percent_decode("%가나"), "%가나");
-        assert_eq!(percent_decode("%a가"), "%a가");
-        assert_eq!(percent_decode("a%20b%EA%B0%80"), "a b가");
+    fn a_visible_window_is_hidden() {
+        assert_eq!(window_action(Some(true)), WindowAction::Hide);
+    }
+
+    #[test]
+    fn a_minimized_or_closed_window_is_shown() {
+        assert_eq!(window_action(Some(false)), WindowAction::Show);
+        assert_eq!(window_action(None), WindowAction::Show);
     }
 }

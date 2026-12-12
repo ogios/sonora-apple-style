@@ -1,10 +1,11 @@
 //! A provider's remote-control surface: what the app reports to the service as playing, what
 //! the service's other apps ask of it, and the account's other devices. Nothing here names a
-//! provider, so `state` and `views` stay on the trait while one module implements it.
+//! provider, so `state` and `views` use the same channel while each provider owns its worker.
 
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// The collection a track plays from, as far as the remote end needs to know it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,14 +16,17 @@ pub enum Collection {
     Saved,
     /// The radio of a track, which goes on with similar songs once the track ends.
     Radio(String),
+    /// The radio of a whole album, playlist or artist.
+    CollectionRadio(crate::RadioSeed, String),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RepeatMode {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Repeat {
     #[default]
     Off,
-    Context,
-    Track,
+    All,
+    One,
 }
 
 /// How the app is named on the account's device list.
@@ -39,12 +43,43 @@ pub enum Naming {
     Custom(String),
 }
 
-/// What the app is playing, in the terms a remote end can show. `track` and `upcoming` are
-/// provider track ids.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NowPlaying {
-    pub track: String,
-    pub upcoming: Vec<String>,
+/// A particular occurrence of a provider track in the queue, stable as it moves through playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedTrack {
+    /// The provider's own id. The queue report leaves files and stations out, so no other id
+    /// reaches a provider here.
+    pub id: String,
+    pub uid: String,
+    pub queued: bool,
+    /// Whether the provider or the app picked the track itself, to follow what the listener
+    /// chose once that runs out.
+    pub suggested: bool,
+    pub added_by: Option<String>,
+    /// Whether the provider mixed this track in as a recommendation, as smart shuffle does.
+    pub recommended: bool,
+}
+
+impl QueuedTrack {
+    pub fn new(id: String, queued: bool) -> Self {
+        Self {
+            id,
+            queued,
+            suggested: false,
+            uid: String::new(),
+            added_by: None,
+            recommended: false,
+        }
+    }
+}
+
+/// What the app is playing, including the recent and upcoming queue windows. Track IDs belong
+/// to the provider; history is chronological and each occurrence keeps its own provenance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub track: Option<QueuedTrack>,
+    /// Recent tracks in chronological order, with the most recent last.
+    pub previous: Vec<QueuedTrack>,
+    pub upcoming: Vec<QueuedTrack>,
     pub context: Option<Collection>,
     /// Where `track` sits in `context`, counted from 0, when that is known.
     pub index: Option<usize>,
@@ -53,46 +88,100 @@ pub struct NowPlaying {
     pub duration: Duration,
     /// From 0 to 1.
     pub volume: f32,
-    pub shuffle: bool,
-    pub repeat: RepeatMode,
+    pub shuffle: Option<bool>,
+    pub repeat: Option<Repeat>,
+    /// The wall-clock time at which `position` was measured, absent for play commands.
+    pub stamp: Option<SystemTime>,
 }
 
-/// Where to begin when a remote end starts playback here, or moves it here.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl Snapshot {
+    /// Whether two snapshots refer to the same current occurrence and queue.
+    pub fn same_queue(&self, other: &Self) -> bool {
+        self.track == other.track
+            && self.previous == other.previous
+            && self.upcoming == other.upcoming
+    }
+
+    pub fn tracks(&self) -> impl Iterator<Item = &QueuedTrack> {
+        self.track
+            .iter()
+            .chain(&self.upcoming)
+            .chain(&self.previous)
+    }
+
+    /// Ignores a steadily advancing clock and identifies changes that need publishing.
+    pub fn change(&self, before: &Self) -> Option<&'static str> {
+        Some(match () {
+            () if self.track != before.track => "track",
+            () if self.previous != before.previous || self.upcoming != before.upcoming => "queue",
+            () if self.context != before.context || self.index != before.index => "context",
+            () if self.playing != before.playing => "play state",
+            () if self.duration != before.duration => "duration",
+            () if self.shuffle != before.shuffle => "shuffle",
+            () if self.repeat != before.repeat => "repeat",
+            () if self.position.abs_diff(before.live_position()) > Duration::from_secs(2) => {
+                "position"
+            }
+            () if self.volume != before.volume => "volume",
+            _ => return None,
+        })
+    }
+
+    /// Extrapolates the published clock without mutating or periodically republishing the snapshot.
+    pub fn live_position(&self) -> Duration {
+        let moved = match self.playing {
+            true => self
+                .stamp
+                .and_then(|stamp| stamp.elapsed().ok())
+                .unwrap_or_default(),
+            false => Duration::ZERO,
+        };
+        match self.duration.is_zero() {
+            true => self.position + moved,
+            false => (self.position + moved).min(self.duration),
+        }
+    }
+}
+
+/// A play request or exact transfer, both using the same playback snapshot as device reports.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Start {
-    pub collection: Option<Collection>,
-    /// The track to open on, or the collection's first when there is none.
-    pub track: Option<String>,
-    /// Where the track to open on sits in `collection`, counted from 0, for when the remote end
-    /// names it only by its place.
-    pub index: Option<usize>,
-    /// What follows `track` when there is no collection to read it from.
-    pub upcoming: Vec<String>,
-    pub position: Duration,
-    pub paused: bool,
+    pub state: std::sync::Arc<Snapshot>,
+    /// Uses the supplied history and upcoming order instead of reconstructing the collection.
+    pub preserve_queue: bool,
+    /// Starts playback here; a queue edit only replaces the play order.
+    pub restart: bool,
 }
 
 /// A request that crosses the wire in either direction: asked of this app by a remote end, or
-/// asked of another device through `Connect::control`.
+/// asked of another device through `Request::Control`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Play,
     Pause,
     Next,
     Previous,
+    /// Plays a local queue occurrence identified by its stable UID.
+    SelectQueue(String),
     Seek(Duration),
     /// From 0 to 1.
     Volume(f32),
     Shuffle(bool),
-    Repeat(RepeatMode),
+    Repeat(Repeat),
     /// Adds a track to the end of the hand-made queue, with the id of whoever queued it when
-    /// the provider says who that is. Sent to another device, `added_by` is left out.
+    /// the provider says who that is. Sent to another device, `added_by` is left out. The id is
+    /// the provider's own, since a file or a station never goes to another device.
     Enqueue {
         id: String,
         added_by: Option<String>,
     },
     /// Plays a collection or a track list, from this app's side only.
     Start(Start),
+    /// Replaces what plays after the current track without restarting playback. History is not
+    /// part of an edit.
+    SetQueue {
+        upcoming: Vec<QueuedTrack>,
+    },
     /// Another device took playback over, so this app has to let go of it.
     Released,
 }
@@ -124,47 +213,23 @@ pub struct Device {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Elsewhere {
     pub device: Device,
-    pub track: Option<String>,
-    pub playing: bool,
-    /// How far into the track the device was at `stamp`. It has moved on since if `playing`.
-    pub position: Duration,
-    pub stamp: SystemTime,
-    pub duration: Duration,
-    pub shuffle: bool,
-    pub repeat: RepeatMode,
-    /// The first tracks the device lists after the one it plays, in order.
-    pub upcoming: Vec<Listed>,
+    pub state: std::sync::Arc<Snapshot>,
 }
 
-/// A track on the queue of a device other than this app.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Listed {
-    pub id: String,
-    /// Whether someone queued it by hand rather than it following from the album or playlist.
-    pub queued: bool,
-    /// What the provider goes by to name who queued it, when it says.
-    pub added_by: Option<String>,
-}
-
-impl Elsewhere {
-    /// How far into the track the device is now, never past its end.
-    pub fn live_position(&self) -> Duration {
-        let moved = match self.playing {
-            true => self.stamp.elapsed().unwrap_or_default(),
-            false => Duration::ZERO,
-        };
-        match self.duration.is_zero() {
-            true => self.position + moved,
-            false => (self.position + moved).min(self.duration),
-        }
-    }
-}
-
-/// The account's devices other than this app, and the one of them that has playback, if any.
+/// Available devices and the playback Sonora is observing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
     pub devices: Vec<Device>,
     pub elsewhere: Option<Elsewhere>,
+}
+
+/// What a device in pairing mode asks of the account that signs it in: its own OAuth client,
+/// and the PKCE challenge and DPoP key thumbprint the code it receives has to be bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    pub client_id: String,
+    pub challenge: String,
+    pub jkt: String,
 }
 
 /// One person in a group session.
@@ -181,6 +246,9 @@ pub struct JamMember {
     pub host: bool,
     /// Whether they are the listener.
     pub you: bool,
+    /// The slug of the provider they listen on, when the gathering spans several. `None` in a
+    /// provider's own Jam, where everyone listens on it.
+    pub provider: Option<String>,
 }
 
 /// A group listening session the listener has joined, in which the host's playback plays here
@@ -195,13 +263,6 @@ pub struct Jam {
     pub link: Option<String>,
 }
 
-impl Jam {
-    /// The person who owns the session, when the provider says who that is.
-    pub fn host(&self) -> Option<&JamMember> {
-        self.members.iter().find(|member| member.host)
-    }
-}
-
 /// A group session a link names, read before the listener joins it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
@@ -213,6 +274,15 @@ pub struct Invite {
 pub enum Event {
     Command(Command),
     Roster(Roster),
+    /// Saved collections or the account's playlist list changed in another client.
+    LibraryChanged,
+    /// Playlists were added, removed, or reordered in the account library.
+    PlaylistListChanged,
+    /// A playlist's contents or attributes changed in another client.
+    PlaylistChanged {
+        id: String,
+        revision: Option<Vec<u8>>,
+    },
     /// One of the account's apps liked a track, or took the like back. `track` is a provider
     /// track id.
     Liked {
@@ -221,57 +291,103 @@ pub enum Event {
     },
     /// The group session changed: joined, updated, or `None` once it ended or was left.
     Jam(Option<Jam>),
-    /// What `Connect::peek` found, or `None` when the link names no group session.
+    /// What `Request::Peek` found, or `None` when the link names no group session.
     Invite(Option<Invite>),
+    /// Handing playback to the device with this id failed.
+    TransferFailed(String),
     /// Starting or joining a group session failed.
     JamFailed,
     /// Leaving or ending the group session failed. The session as it stands follows as a `Jam`.
     LeaveFailed,
 }
 
-/// The connection to a provider's device network. Every call is fire-and-forget: what comes
-/// back arrives as an `Event`.
-pub trait Connect: Send + Sync {
-    /// Shows this app on the account's device list, or takes it off. Nothing is announced and no
-    /// connection is made until the first `true`.
-    fn enable(&self, on: bool);
+/// Whether the app joins the device list or only follows the account's playback.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Off,
+    Observe,
+    Publish,
+}
 
-    /// Changes the name the app goes by on the device list. A name typed in keystroke by keystroke
-    /// is fine, since the provider waits for it to settle.
-    fn rename(&self, naming: Naming);
+/// Requests sent to the provider's worker; replies arrive through `Event`.
+pub enum Request {
+    Mode(Mode),
+    Rename(Naming),
+    /// Publishing claims playback, so only listener-initiated playback should be reported.
+    Publish(Option<std::sync::Arc<Snapshot>>),
+    Transfer(String),
+    Control(String, Command),
+    /// Advances within the remote queue to a specific occurrence.
+    Jump {
+        device: String,
+        track: QueuedTrack,
+        forward: bool,
+    },
+    Join(String),
+    Peek(String),
+    Start,
+    Leave,
+    Kick(String),
+}
 
-    /// Reports what plays, or that nothing does. A report claims playback for this app, so only
-    /// something the listener started should be sent.
-    fn publish(&self, now: Option<NowPlaying>);
+/// A provider-independent channel to the device worker. Dropping the last handle ends it.
+pub struct Connect {
+    device: String,
+    /// Whether the network has group sessions to start and join.
+    jams: bool,
+    queue_jump: bool,
+    requests: UnboundedSender<Request>,
+    events: Mutex<Option<UnboundedReceiver<Event>>>,
+}
 
-    /// The events from the network. Taken once; later calls get `None`.
-    fn events(&self) -> Option<UnboundedReceiver<Event>>;
+impl Connect {
+    /// Creates the app handle and the worker's request receiver and event sender.
+    pub fn new(device: String) -> (Self, UnboundedReceiver<Request>, UnboundedSender<Event>) {
+        let (requests, incoming) = unbounded_channel();
+        let (outgoing, events) = unbounded_channel();
+        (
+            Self {
+                device,
+                jams: true,
+                queue_jump: false,
+                requests,
+                events: Mutex::new(Some(events)),
+            },
+            incoming,
+            outgoing,
+        )
+    }
 
-    /// The id this app goes by on the account's device list.
-    fn device(&self) -> String;
+    pub fn send(&self, request: Request) {
+        self.requests.send(request).ok();
+    }
 
-    /// Moves playback to another device of the account.
-    fn transfer(&self, to: &str);
+    /// Taken once by the state entity that owns the device list.
+    pub fn events(&self) -> Option<UnboundedReceiver<Event>> {
+        self.events.lock().ok()?.take()
+    }
 
-    /// Sends a command to another device of the account. A `Start` it does not take comes back as
-    /// `Event::Command(Command::Start)`, so it plays here instead.
-    fn control(&self, device: &str, command: Command);
+    pub fn device(&self) -> &str {
+        &self.device
+    }
 
-    /// Joins a friend's group session from the link they shared. The session arrives as an
-    /// `Event::Jam` once it is joined.
-    fn join(&self, link: &str);
+    /// Marks a network that has no group sessions, so the app offers none.
+    pub fn without_jams(mut self) -> Self {
+        self.jams = false;
+        self
+    }
 
-    /// Starts a group session on this app, or reports the one already running. The session
-    /// arrives as an `Event::Jam` once it started.
-    fn start(&self);
+    pub fn with_queue_jump(mut self) -> Self {
+        self.queue_jump = true;
+        self
+    }
 
-    /// Reads the group session a link names without joining it, so the listener can be asked.
-    /// What it found arrives as an `Event::Invite`.
-    fn peek(&self, link: &str);
+    pub fn queue_jump(&self) -> bool {
+        self.queue_jump
+    }
 
-    /// Leaves the group session joined, or ends the one the listener started.
-    fn leave(&self);
-
-    /// Removes a member, by `JamMember::id`, from the group session the listener owns.
-    fn kick(&self, member: &str);
+    pub fn jams(&self) -> bool {
+        self.jams
+    }
 }

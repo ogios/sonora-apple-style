@@ -8,7 +8,8 @@ use gpui::{
 use i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::metrics::{Metrics, Rounding, Text};
+use crate::metrics::{Metrics, Rounding, RowSize, Text};
+use crate::motion::mix;
 use crate::palette::CoverPalette;
 
 pub const MIN_FONT: f32 = 10.;
@@ -19,7 +20,10 @@ pub const MIN_LYRICS_SCALE: f32 = 0.6;
 pub const MAX_LYRICS_SCALE: f32 = 2.;
 
 const FADE: Duration = Duration::from_millis(320);
-const FRAME: Duration = Duration::from_millis(8);
+/// How often a theme fade steps, at most 60 times a second. Every step redraws each window
+/// without its view caches, since views read the theme in render, so stepping faster than a
+/// common display only costs frames on a fast one.
+const FRAME: Duration = Duration::from_micros(16_667);
 
 const SURFACE_TINT: f32 = 0.5;
 const BORDER_TINT: f32 = 0.4;
@@ -27,13 +31,19 @@ const TEXT_TINT: f32 = 0.12;
 const MAX_WASH_SATURATION: f32 = 0.7;
 const MIN_ACCENT_SATURATION: f32 = 0.6;
 const MAX_ACCENT_SATURATION: f32 = 0.85;
+/// The contrast secondary text keeps against every fill it sits on, the WCAG minimum for text.
+const READABLE: f32 = 4.5;
+/// How far `readable_muted` moves secondary text's lightness per try.
+const LIFT_STEP: f32 = 0.005;
 /// Art lighter than this wears a dark control and art darker than it a light
 /// one, which is the whole of what tells a white sleeve from a black one.
 const NEUTRAL_PIVOT: f32 = 0.5;
+/// The least lightness gap `legible` leaves between a tint and the surface under it.
+const LEGIBLE_DISTANCE: f32 = 0.34;
 const SYSTEM_FILLS: bool = cfg!(target_os = "windows");
-/// Whether the platform can blur the desktop behind a see-through window. Linux and FreeBSD
-/// compositors ignore the request, so the setting is not offered there at all.
-pub const WINDOW_BLUR: bool = !cfg!(any(target_os = "linux", target_os = "freebsd"));
+/// Whether the compositor can make the window see-through on its own, such as a Hyprland or
+/// KWin rule that dims an unfocused window. Window blur then stays available at full opacity.
+pub const COMPOSITOR_OPACITY: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
 
 /// What a fill keeps of itself once the window is fully see-through. The page
 /// background has no floor — a clear window is the point — but everything drawn
@@ -43,23 +53,54 @@ pub const WINDOW_BLUR: bool = !cfg!(any(target_os = "linux", target_os = "freebs
 /// it holds the least and still lands in the same place.
 const SURFACE_FLOOR: f32 = 0.2;
 const HEADER_FLOOR: f32 = 0.15;
+/// What the chrome's edges keep once the window is fully see-through. The fills they part
+/// are gone by then, so a faint line is all that still shows where the sheet lies.
+const EDGE_FLOOR: f32 = 0.2;
 
 /// How much of a fill's alpha survives on a see-through window before the
 /// slider takes its share. A surface reads denser than its own alpha because the
 /// page is still painted underneath it, which leaves the floor almost inert in
-/// the middle of the slider; a flat cut is the one lever that thins a fill
-/// across the whole of it. The same backing is what makes the cut safe at the top
-/// of the slider — a barely transparent page hides the step on its own. The head
-/// is cut harder: it replaces the page rather than sitting on it, and takes the
-/// page back only while it is pinned, so at rest it can be nearly glass.
+/// the middle of the slider; a cut is the one lever that thins a fill across the
+/// whole of it. The head is cut harder: it replaces the page rather than sitting
+/// on it, and takes the page back only while it is pinned, so at rest it can be
+/// nearly glass.
 const SURFACE_WEIGHT: f32 = 0.68;
 const HEADER_WEIGHT: f32 = 0.5;
+/// How much of the desktop a window lets through before the cuts above land in
+/// full. A fill is mixed against the page under it, so a cut taken whole at the top
+/// of the slider would shift every control the moment the window stops being
+/// opaque; they ease in across this stretch instead.
+const CLEAR_RAMP: f32 = 0.1;
+
+/// Whether the platform blurs the desktop behind a see-through window. A Linux or FreeBSD
+/// compositor may or may not, and may change its mind while Sonora runs, so the root keeps this
+/// current from the window and the blur setting is offered only while it holds.
+#[derive(Clone, Copy)]
+pub struct WindowBlur(bool);
+
+impl Global for WindowBlur {}
+
+impl WindowBlur {
+    pub fn supported(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|blur| blur.0)
+    }
+
+    /// Records what the window reports, touching the global only when the answer changed so its
+    /// observers run once per change.
+    pub fn update(window: &gpui::Window, cx: &mut App) {
+        let supported = window.is_background_blur_supported();
+        if !cx.has_global::<Self>() || Self::supported(cx) != supported {
+            cx.set_global(Self(supported));
+        }
+    }
+}
 
 /// The window background a look asks the platform for. Blur needs something to show through,
-/// so only a see-through window on a platform that can blur gets it, and only an opaque one
-/// can take the platform's own fill.
+/// so it goes to a see-through window, or to any window where the compositor can make it
+/// see-through. Only an opaque window can take the platform's own fill. A platform that cannot
+/// blur draws a blurred background as a plain see-through one.
 pub fn backdrop(blur_window: bool, transparent: bool) -> WindowBackgroundAppearance {
-    match WINDOW_BLUR && blur_window && transparent {
+    match blur_window && (transparent || COMPOSITOR_OPACITY) {
         true => WindowBackgroundAppearance::Blurred,
         false => match SYSTEM_FILLS && !transparent {
             true => WindowBackgroundAppearance::Opaque,
@@ -68,18 +109,36 @@ pub fn backdrop(blur_window: bool, transparent: bool) -> WindowBackgroundAppeara
     }
 }
 
+/// Keeps `tint` readable on `behind` by pushing its lightness away from the surface's. A tint
+/// that already stands far enough apart comes back unchanged.
+pub fn legible(tint: Hsla, behind: Hsla) -> Hsla {
+    let distance = (tint.l - behind.l).abs();
+    if distance >= LEGIBLE_DISTANCE {
+        return tint;
+    }
+    let lighter = behind.l + LEGIBLE_DISTANCE;
+    let darker = behind.l - LEGIBLE_DISTANCE;
+    let l = match lighter <= 1. {
+        true => lighter,
+        false => darker.max(0.),
+    };
+    Hsla { l, ..tint }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub kind: ThemeKind,
     pub rounding: Rounding,
     pub font: f32,
+    /// How tall table rows stand.
+    pub rows: RowSize,
     pub transparent: bool,
     pub transparency: f32,
     /// Whether the frosted treatments are painted. See `ui::blurring`.
     pub blur: bool,
     /// Whether a see-through window asks the platform to blur the desktop behind it.
     pub blur_window: bool,
-    /// Whether the chrome is drawn as floating Liquid Glass panels. See `ui::liquid`.
+    /// Float chrome on rounded, translucent panels.
     pub liquid: bool,
     pub tint: Option<Hsla>,
     pub tint_secondary: Option<Hsla>,
@@ -195,60 +254,15 @@ pub struct ThemeOverrides {
     pub table_hover: Option<String>,
     pub table_active: Option<String>,
     pub table_active_border: Option<String>,
+    pub status_error: Option<String>,
+    pub status_success: Option<String>,
+    pub status_warning: Option<String>,
+    pub status_info: Option<String>,
     pub radius: Option<f32>,
     pub font_size: Option<f32>,
 }
 
 impl ThemeOverrides {
-    /// Applies valid values from `overlay` and keeps the remaining values.
-    pub fn merged(mut self, overlay: &Self) -> Self {
-        macro_rules! apply_color {
-            ($($field:ident),+ $(,)?) => {
-                $(
-                    if overlay.$field.as_deref().is_some_and(|value| parse_color(value).is_some()) {
-                        self.$field = overlay.$field.clone();
-                    }
-                )+
-            };
-        }
-
-        apply_color!(
-            background,
-            foreground,
-            border,
-            muted,
-            overlay,
-            overlay_foreground,
-            muted_foreground,
-            secondary,
-            secondary_hover,
-            secondary_active,
-            primary,
-            primary_foreground,
-            primary_hover,
-            danger,
-            danger_foreground,
-            danger_hover,
-            popover,
-            popover_foreground,
-            progress_bar,
-            selection,
-            sidebar,
-            sidebar_accent,
-            sidebar_border,
-            title_bar_border,
-            table_head,
-            table_head_foreground,
-            table_row_border,
-            table_hover,
-            table_active,
-            table_active_border,
-        );
-        self.radius = overlay.radius.or(self.radius);
-        self.font_size = overlay.font_size.or(self.font_size);
-        self
-    }
-
     /// Reports whether a field is one of the color tokens a theme file may set. Radius and font
     /// size are left out because the Appearance pickers own them.
     pub fn is_color(field: &str) -> bool {
@@ -284,6 +298,10 @@ impl ThemeOverrides {
                 | "table_hover"
                 | "table_active"
                 | "table_active_border"
+                | "status_error"
+                | "status_success"
+                | "status_warning"
+                | "status_info"
         )
     }
 
@@ -330,6 +348,10 @@ impl ThemeOverrides {
             table_hover,
             table_active,
             table_active_border,
+            status_error,
+            status_success,
+            status_warning,
+            status_info,
         );
         None
     }
@@ -372,29 +394,40 @@ pub struct Theme {
     pub progress_bar: Hsla,
     pub selection: Hsla,
     pub sidebar: Hsla,
-    /// The fill under a hovered or selected sidebar entry, thinned the way `secondary_hover`
-    /// is and for the same reason.
+    /// The fill under the sidebar entry of the page that is open, thinned the way
+    /// `secondary_hover` is and for the same reason.
     pub sidebar_accent: Hsla,
     pub sidebar_border: Hsla,
     pub title_bar_border: Hsla,
     pub table_head: Hsla,
     pub table_head_foreground: Hsla,
     pub table_row_border: Hsla,
+    /// The one hover fill every row shares: table rows, cards, and sidebar entries alike. The
+    /// built-in themes set it to half of `sidebar_accent`, so a hovered row reads lighter than
+    /// the open page's entry.
     pub table_hover: Hsla,
     pub table_active: Hsla,
     pub table_active_border: Hsla,
+    /// The hues of a status mark drawn on a popover, such as the icon of a toast that failed,
+    /// succeeded, warns or informs. They are bright enough to read as an icon, unlike `danger`,
+    /// which fills a button.
+    pub status_error: Hsla,
+    pub status_success: Hsla,
+    pub status_warning: Hsla,
+    pub status_info: Hsla,
     pub radius: Pixels,
     pub font_size: Pixels,
     pub metrics: Metrics,
     pub transparent: bool,
+    /// What the window keeps of its own fill: 1 on an opaque window, less on a see-through one.
+    pub opacity: f32,
     /// Whether the frosted treatments are painted. Read it through `ui::blurring` rather
     /// than reaching for the field, so every site asks the same question.
     pub blur: bool,
     /// Whether a see-through window asks the platform to blur the desktop behind it. Only
     /// `ui::backdrop` reads it.
     pub blur_window: bool,
-    /// Whether the chrome floats as Liquid Glass panels: inset, deeply rounded, rimmed and
-    /// shaded so they read as having thickness. Read it through `ui::liquid`.
+    /// Float chrome on rounded, translucent panels.
     pub liquid: bool,
     pub tint: Option<Hsla>,
     /// The cover's runner-up hue, carried beside the lead tint for two-colour
@@ -414,13 +447,13 @@ impl Global for Transition {}
 impl Theme {
     pub fn dark() -> Self {
         Self {
-            background: rgb(0x0a0a0a).into(),
+            background: rgb(0x0b0b0b).into(),
             foreground: rgb(0xfafafa).into(),
             border: rgba(0x50505066).into(),
             muted: rgb(0x262626).into(),
             overlay: rgba(0x0000008c).into(),
             overlay_foreground: rgb(0xfafafa).into(),
-            muted_foreground: rgb(0x909090).into(),
+            muted_foreground: rgb(0x919191).into(),
             secondary: rgb(0x171717).into(),
             secondary_hover: rgba(0x36363666).into(),
             secondary_active: rgba(0x4d4d4d66).into(),
@@ -434,20 +467,25 @@ impl Theme {
             popover_foreground: rgb(0xfafafa).into(),
             progress_bar: rgb(0xf5f5f5).into(),
             selection: rgb(0x1d4ed8).into(),
-            sidebar: rgb(0x0a0a0a).into(),
+            sidebar: rgb(0x070707).into(),
             sidebar_accent: rgba(0x50505066).into(),
-            sidebar_border: rgb(0x262626).into(),
+            sidebar_border: rgb(0x181818).into(),
             title_bar_border: rgb(0x262626).into(),
             table_head: rgba(0x171717cc).into(),
             table_head_foreground: rgb(0x8a8a8a).into(),
             table_row_border: rgba(0x262626b3).into(),
-            table_hover: rgba(0x3b3b3b66).into(),
+            table_hover: rgba(0x50505033).into(),
             table_active: rgba(0x1e40af33).into(),
             table_active_border: rgb(0x1d4ed8).into(),
+            status_error: rgb(0xff6369).into(),
+            status_success: rgb(0x4ade80).into(),
+            status_warning: rgb(0xfbbf24).into(),
+            status_info: rgb(0x60a5fa).into(),
             radius: px(6.),
             font_size: px(14.),
             metrics: Metrics::default(),
             transparent: false,
+            opacity: 1.,
             blur: false,
             blur_window: false,
             liquid: false,
@@ -464,7 +502,7 @@ impl Theme {
             muted: rgb(0xe5e5e5).into(),
             overlay: rgba(0x0000008c).into(),
             overlay_foreground: rgb(0xfafafa).into(),
-            muted_foreground: rgb(0x606060).into(),
+            muted_foreground: rgb(0x5e5e5e).into(),
             secondary: rgb(0xf5f5f5).into(),
             secondary_hover: rgba(0xd5d5d566).into(),
             secondary_active: rgba(0xb7b7b766).into(),
@@ -473,25 +511,30 @@ impl Theme {
             primary_hover: rgba(0x262626b3).into(),
             danger: rgb(0xb91c1c).into(),
             danger_foreground: rgb(0xfef2f2).into(),
-            danger_hover: rgba(0x991b1bb3).into(),
+            danger_hover: rgba(0x991b1bc1).into(),
             popover: rgb(0xffffff).into(),
             popover_foreground: rgb(0x171717).into(),
             progress_bar: rgb(0x262626).into(),
             selection: rgb(0x2563eb).into(),
-            sidebar: rgb(0xf5f5f5).into(),
+            sidebar: rgb(0xededed).into(),
             sidebar_accent: rgba(0xcdcdcd66).into(),
-            sidebar_border: rgb(0xd4d4d4).into(),
+            sidebar_border: rgb(0xe4e4e4).into(),
             title_bar_border: rgb(0xd4d4d4).into(),
             table_head: rgba(0xf5f5f5e6).into(),
             table_head_foreground: rgb(0x666666).into(),
             table_row_border: rgba(0xd4d4d4b3).into(),
-            table_hover: rgba(0xe8e8e866).into(),
+            table_hover: rgba(0xcdcdcd33).into(),
             table_active: rgba(0x2563eb1f).into(),
             table_active_border: rgb(0x2563eb).into(),
+            status_error: rgb(0xdc2626).into(),
+            status_success: rgb(0x16a34a).into(),
+            status_warning: rgb(0xd97706).into(),
+            status_info: rgb(0x2563eb).into(),
             radius: px(6.),
             font_size: px(14.),
             metrics: Metrics::default(),
             transparent: false,
+            opacity: 1.,
             blur: false,
             blur_window: false,
             liquid: false,
@@ -568,7 +611,42 @@ impl Theme {
             ..self.selection
         };
         self.table_active_border = self.primary;
+        self.muted_foreground = self.readable_muted(dark);
         self
+    }
+
+    /// `muted_foreground` moved away from the background just far enough to read at `READABLE`
+    /// on every surface and fill secondary text sits on. A tint keeps each colour's lightness but
+    /// not its luminance, so a saturated cover would otherwise sink secondary text into a selected
+    /// row.
+    fn readable_muted(&self, dark: bool) -> Hsla {
+        let grounds = [self.background, self.popover, self.sidebar];
+        let fills = [
+            self.table_active,
+            self.table_hover,
+            self.secondary_active,
+            self.secondary_hover,
+            self.secondary,
+            self.muted,
+            self.sidebar_accent,
+        ];
+        let reads = |text: Hsla| {
+            grounds.iter().all(|&ground| {
+                contrast(text, ground) >= READABLE
+                    && fills
+                        .iter()
+                        .all(|&fill| contrast(text, ground.blend(fill)) >= READABLE)
+            })
+        };
+        let step = match dark {
+            true => LIFT_STEP,
+            false => -LIFT_STEP,
+        };
+        let mut text = self.muted_foreground;
+        while !reads(text) && (0. ..=1.).contains(&(text.l + step)) {
+            text.l += step;
+        }
+        text
     }
 
     /// The primary fill for a hue the theme is not wearing, so an element can
@@ -672,6 +750,8 @@ impl Theme {
             foreground,
             border,
             muted,
+            overlay,
+            overlay_foreground,
             muted_foreground,
             secondary,
             secondary_hover,
@@ -696,6 +776,10 @@ impl Theme {
             table_hover,
             table_active,
             table_active_border,
+            status_error,
+            status_success,
+            status_warning,
+            status_info,
         );
         theme
     }
@@ -739,6 +823,10 @@ impl Theme {
         apply_color!(table_hover);
         apply_color!(table_active);
         apply_color!(table_active_border);
+        apply_color!(status_error);
+        apply_color!(status_success);
+        apply_color!(status_warning);
+        apply_color!(status_info);
 
         if let Some(radius) = overrides.radius {
             self.radius = px(radius.clamp(0., 24.));
@@ -752,26 +840,33 @@ impl Theme {
     /// Thins every fill the window draws, so a see-through window stays one
     /// surface instead of a sheet of glass with opaque slabs floating on it.
     ///
-    /// `opacity` is what the window itself keeps. The page background follows it
-    /// all the way down; anything painted *over* that background — a field, a
-    /// card, a hover — keeps a floor, because those read as layers above the
-    /// glass and have to stay legible once the glass is gone entirely. The
-    /// table head is flattened first: it is a tint meant to sit on an opaque
-    /// page, and veiling the two layers separately is what makes it read solid.
+    /// `opacity` is what the window itself keeps. The page background and the
+    /// chrome's follow it all the way down, so each still paints its own part of
+    /// the window once. The edges between them fade with them down to a faint
+    /// line. Anything painted over them, such as a field, a card or a hover, keeps
+    /// a floor, because it reads as a layer above the glass and has to stay
+    /// legible once the glass is gone. The table head is flattened first, since it
+    /// is a tint meant to sit on an opaque page and veiling the two layers
+    /// separately makes it read solid.
     ///
-    /// `popover` is deliberately left out. A menu, a modal or a toast covers
-    /// content rather than wallpaper, so thinning it only lets the page bleed
-    /// through the thing that was raised to be read.
+    /// `popover` is left out. A menu, a modal or a toast covers content rather
+    /// than wallpaper, so thinning it only lets the page bleed through the thing
+    /// that was raised to be read.
     fn see_through(&mut self, opacity: f32) {
+        let clearing = clearing(opacity);
+        let weight = |full: f32| 1. - (1. - full) * clearing;
+
         self.table_head = veil(
             self.background.blend(self.table_head),
             opacity,
             HEADER_FLOOR,
         )
-        .opacity(HEADER_WEIGHT);
+        .opacity(weight(HEADER_WEIGHT));
 
         self.background = veil(self.background, opacity, 0.);
         self.sidebar = veil(self.sidebar, opacity, 0.);
+        self.sidebar_border = veil(self.sidebar_border, opacity, EDGE_FLOOR);
+        self.title_bar_border = veil(self.title_bar_border, opacity, EDGE_FLOOR);
 
         for surface in [
             &mut self.sidebar_accent,
@@ -782,7 +877,7 @@ impl Theme {
             &mut self.table_hover,
             &mut self.table_active,
         ] {
-            *surface = veil(*surface, opacity, SURFACE_FLOOR).opacity(SURFACE_WEIGHT);
+            *surface = veil(*surface, opacity, SURFACE_FLOOR).opacity(weight(SURFACE_WEIGHT));
         }
     }
 
@@ -798,14 +893,18 @@ impl Theme {
         }
         theme.radius = look.rounding.radius();
         theme = theme.with_overrides(overrides);
+        theme.opacity = match look.transparent {
+            true => 1. - look.transparency.clamp(0., MAX_TRANSPARENCY),
+            false => 1.,
+        };
         if look.transparent {
-            theme.see_through(1. - look.transparency.clamp(0., MAX_TRANSPARENCY));
+            theme.see_through(theme.opacity);
         }
         theme.font_size = base;
-        theme.metrics = match look.liquid {
-            true => Metrics::new(base).roomy(),
-            false => Metrics::new(base),
-        };
+        theme.metrics = Metrics::new(base, look.rows);
+        if look.liquid {
+            theme.metrics = theme.metrics.roomy(look.rows);
+        }
         theme.transparent = look.transparent;
         theme.blur = look.blur;
         theme.blur_window = look.blur_window;
@@ -845,7 +944,7 @@ impl Theme {
                 let delta = start.elapsed().as_secs_f32() / FADE.as_secs_f32();
                 let step = match delta >= 1. {
                     true => to,
-                    false => from.mixed(&to, crate::motion::ease_out_cubic(delta)),
+                    false => from.mixed(&to, ease_out(delta)),
                 };
                 cx.update(|cx| {
                     cx.set_global(step);
@@ -868,6 +967,12 @@ fn resolve(look: Look, cx: &App) -> Look {
     }
 }
 
+/// How far the cuts have set in on a window that keeps `opacity` of itself, from 0 on an
+/// opaque window to 1 once it lets through `CLEAR_RAMP` of the desktop or more.
+fn clearing(opacity: f32) -> f32 {
+    ((1. - opacity) / CLEAR_RAMP).clamp(0., 1.)
+}
+
 /// Thins one fill for a window that keeps `opacity` of itself, leaving `floor`
 /// of the fill behind when the window keeps nothing. The fill's own alpha is a
 /// factor, not a target, so a tint stays a tint.
@@ -878,16 +983,8 @@ fn veil(color: Hsla, opacity: f32, floor: f32) -> Hsla {
     }
 }
 
-fn mix(from: Hsla, to: Hsla, delta: f32) -> Hsla {
-    let (from, to) = (Rgba::from(from), Rgba::from(to));
-    let channel = |from: f32, to: f32| from + (to - from) * delta;
-
-    Hsla::from(Rgba {
-        r: channel(from.r, to.r),
-        g: channel(from.g, to.g),
-        b: channel(from.b, to.b),
-        a: channel(from.a, to.a),
-    })
+fn ease_out(delta: f32) -> f32 {
+    1. - (1. - delta.clamp(0., 1.)).powi(3)
 }
 
 fn wash(base: Hsla, tint: Hsla, strength: f32) -> Hsla {
@@ -899,8 +996,27 @@ fn wash(base: Hsla, tint: Hsla, strength: f32) -> Hsla {
     }
 }
 
+/// The WCAG contrast ratio between two opaque colours, from 1 to 21.
+pub fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The WCAG relative luminance of a colour, ignoring its alpha.
+fn luminance(color: Hsla) -> f32 {
+    let Rgba { r, g, b, .. } = color.to_rgb();
+    let linear = |c: f32| match c <= 0.04045 {
+        true => c / 12.92,
+        false => ((c + 0.055) / 1.055).powf(2.4),
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
 fn parse_color(value: &str) -> Option<Hsla> {
-    let value = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    let value = value
+        .trim()
+        .strip_prefix('#')
+        .unwrap_or_else(|| value.trim());
     let parsed = u32::from_str_radix(value, 16).ok()?;
     match value.len() {
         6 => Some(rgb(parsed).into()),
@@ -985,6 +1101,7 @@ mod tests {
             kind: ThemeKind::Dark,
             rounding: Rounding::Subtle,
             font: 14.,
+            rows: RowSize::default(),
             transparent: false,
             transparency: 0.,
             blur: false,

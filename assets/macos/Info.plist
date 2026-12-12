@@ -8,6 +8,8 @@
 	<string>sonora</string>
 	<key>CFBundleIconFile</key>
 	<string>sonora</string>
+	<key>CFBundleIconName</key>
+	<string>sonora</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.nolight.sonora</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -24,6 +26,14 @@
 	<string>@VERSION@</string>
 	<key>CFBundleURLTypes</key>
 	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Sonora link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>sonora</string>
+			</array>
+		</dict>
 		<dict>
 			<key>CFBundleURLName</key>
 			<string>Spotify link</string>
@@ -124,6 +134,18 @@
 				<string>public.aifc-audio</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>M3U Playlist</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.m3u-playlist</string>
+			</array>
+		</dict>
 	</array>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.music</string>
@@ -131,5 +153,11 @@
 	<string>11.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Sonora looks for TVs and speakers on your network to cast music to.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_googlecast._tcp</string>
+	</array>
 </dict>
 </plist>
