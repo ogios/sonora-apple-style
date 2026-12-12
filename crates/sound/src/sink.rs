@@ -352,8 +352,9 @@ struct Queue {
     /// Chunks appended and not yet played out or retired.
     live: Arc<AtomicUsize>,
     spares: Spares,
-    /// ardftsrc at its good preset, for every packet that is not at the device's rate.
-    resampler: RealtimeResampler,
+    /// Allocate the FFT buffers only when a packet needs conversion. An idle engine
+    /// or a run of packets at the device rate needs no resampler.
+    resampler: Option<RealtimeResampler>,
     /// The cue generation the audio the resampler holds belongs to.
     generation: u32,
     /// Whether the player runs while the output is paused, only to let retired chunks out.
@@ -476,14 +477,6 @@ impl Paced {
 impl Queue {
     /// A queue for `player`, whose chunks publish into `format`, on a device that runs at `rate`.
     fn new(player: Arc<rodio::Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
-        // the input format is a placeholder: each packet starts a span in its own
-        let config = ardftsrc::PRESET_GOOD
-            .with_input_rate(rate as usize)
-            .with_output_rate(rate as usize)
-            .with_channels(2);
-        // rodio refuses a zero rate when the output opens, so the config is always valid
-        let resampler = RealtimeResampler::new(config)
-            .expect("PRESET_GOOD at the device's non-zero rate, in stereo, is a valid config");
         let generation = cue.generation.load(Ordering::Relaxed);
         Self {
             player,
@@ -492,7 +485,7 @@ impl Queue {
             cue,
             live: Arc::default(),
             spares: Spares::new(),
-            resampler,
+            resampler: None,
             generation,
             draining: false,
         }
@@ -519,10 +512,18 @@ impl Queue {
             // What the resampler holds of another rate goes first, as the span this packet
             // would have started lets it out, and then the packet itself, as it is.
             let tail = self.flush(born);
+            self.resampler = None;
             return tail + self.append(packet, born);
         }
-        let resampler = &mut self.resampler;
         let channels = usize::from(packet.channels.get());
+        let resampler = self.resampler.get_or_insert_with(|| {
+            let config = ardftsrc::PRESET_GOOD
+                .with_input_rate(rate as usize)
+                .with_output_rate(device as usize)
+                .with_channels(channels);
+            RealtimeResampler::new(config)
+                .expect("non-zero packet and device rates and channels form a valid config")
+        });
 
         // pieces about as long as the packet, so a resampled queue paces like the packets did
         let frames = packet.samples.len() / channels;
@@ -549,7 +550,9 @@ impl Queue {
     /// `Paced::flush`, for audio written in cue generation `born`.
     fn flush(&mut self, born: u32) -> usize {
         self.forget_cleared(born);
-        let resampler = &mut self.resampler;
+        let Some(resampler) = self.resampler.as_mut() else {
+            return 0;
+        };
         if resampler.is_empty() {
             return 0;
         }
@@ -566,7 +569,9 @@ impl Queue {
     }
 
     fn held_back(&self) -> usize {
-        self.resampler.samples_outstanding()
+        self.resampler
+            .as_ref()
+            .map_or(0, RealtimeResampler::samples_outstanding)
     }
 
     /// Queues what the resampler has ready in pieces of `frames` frames, as audio of cue
@@ -575,7 +580,7 @@ impl Queue {
     fn queue_ready(&mut self, frames: usize, born: u32) -> usize {
         let mut queued = 0;
         loop {
-            let Some(span) = self.resampler.read_span(frames) else {
+            let Some(span) = self.resampler.as_mut().and_then(|r| r.read_span(frames)) else {
                 return queued;
             };
             let (channels, rate) = (span.channels() as u16, span.sample_rate() as u32);
@@ -619,7 +624,9 @@ impl Queue {
             return;
         }
         self.generation = born;
-        self.resampler.reset();
+        if let Some(resampler) = self.resampler.as_mut() {
+            resampler.reset();
+        }
     }
 }
 
@@ -741,6 +748,35 @@ mod tests {
         );
         player.play();
         assert!(chain.take(256).any(|sample| sample != 0.));
+    }
+
+    /// A direct packet must follow the converted tail at a gapless join, but never
+    /// inherit a tail from before a seek.
+    #[test]
+    fn native_packets_drain_only_the_current_resampled_tail() {
+        let (cue, _) = Cue::new();
+        let (player, _chain, format) = open();
+        let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
+        let direct = || packet(vec![0.; 512], 2, 48_000).unwrap();
+        let converted = || packet(vec![0.5; 882], 2, 44_100).unwrap();
+
+        cue.arm();
+        assert_eq!(queue.write(direct()), 512);
+        assert!(queue.resampler.is_none());
+
+        queue.write(converted());
+        let tail = queue.held_back();
+        assert!(tail > 0);
+        assert_eq!(queue.write(direct()), tail + 512);
+        assert_eq!(queue.held_back(), 0);
+        assert!(queue.resampler.is_none());
+
+        queue.write(converted());
+        assert!(queue.held_back() > 0);
+        cue.clear();
+        cue.arm();
+        assert_eq!(queue.write(direct()), 512);
+        assert_eq!(queue.held_back(), 0);
     }
 
     /// A player and the chain its queue plays through, as an output opens them.
