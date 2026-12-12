@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Pixels, ScrollHandle,
-    ScrollWheelEvent, SharedString, StyleRefinement, Window, div, point, px, relative, svg,
+    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Pixels, ScrollEvent,
+    ScrollHandle, SharedString, StyleRefinement, Window, div, point, px, relative, svg,
 };
 
 use std::time::Duration;
@@ -135,15 +135,15 @@ impl RenderOnce for Rail {
             .track_scroll(&scroll)
             // A touchpad already moves smoothly. A wheel jumps a whole step, which the glide
             // eases out.
-            .on_scroll_wheel(move |event: &ScrollWheelEvent, window, _| {
-                match event.delta.precise() {
+            .on_scroll(
+                move |event: &ScrollEvent, window, _| match event.delta.precise() {
                     true => gliding.jump(&wheeled, wheeled.offset()),
                     false if event.delta.pixel_delta(LINE).x != Pixels::ZERO => {
                         gliding.nudge(&wheeled, window)
                     }
                     false => {}
-                }
-            })
+                },
+            )
             .fade_sides(FADE, FADE)
             .children(
                 children

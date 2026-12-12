@@ -543,6 +543,14 @@ impl NetEaseClient {
 
 #[async_trait]
 impl MusicApi for NetEaseClient {
+    fn reads_ahead(&self) -> bool {
+        true
+    }
+
+    fn library_refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(5 * 60))
+    }
+
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {
         let kind = match kind {
             MediaKind::Track => "song",

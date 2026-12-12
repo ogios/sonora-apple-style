@@ -6,7 +6,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyView, App, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Render, ScrollWheelEvent, SharedString, SpringState, Task, TextShadow,
+    Render, ScrollEvent, SharedString, SpringState, Task, TextShadow,
 };
 use gpui::{Window, canvas, deferred, div, phi, px, relative};
 use i18n::t;
@@ -388,12 +388,7 @@ impl FullscreenView {
         self.over_volume || self.over_zone || self.over_panel || self.volume_held
     }
 
-    fn turn_volume(
-        &mut self,
-        event: &ScrollWheelEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn turn_volume(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height()).y;
         if delta == Pixels::ZERO {
             return;
@@ -967,7 +962,7 @@ impl FullscreenView {
             .relative()
             .flex()
             .flex_none()
-            .on_scroll_wheel(cx.listener(Self::turn_volume))
+            .on_scroll(cx.listener(Self::turn_volume))
             .child(
                 div()
                     .id("fullscreen-volume-hover")
@@ -1019,7 +1014,7 @@ impl FullscreenView {
                         .pb(theme.metrics.control_small + px(PILL_GAP) * 2.)
                         .flex()
                         .justify_center()
-                        .on_scroll_wheel(cx.listener(Self::turn_volume))
+                        .on_scroll(cx.listener(Self::turn_volume))
                         .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                             this.over_zone = *hovering;
                             cx.notify();
@@ -1041,7 +1036,7 @@ impl FullscreenView {
                             .rounded(theme.radius)
                             .border_1()
                             .border_color(theme.border)
-                            .on_scroll_wheel(cx.listener(Self::turn_volume))
+                            .on_scroll(cx.listener(Self::turn_volume))
                             .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                                 this.over_panel = *hovering;
                                 cx.notify();
@@ -1448,7 +1443,7 @@ impl Render for FullscreenView {
             // control underneath swallows for itself.
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.poke(cx)))
             // A trackpad reports fingers that only touch it as a scroll that moves nothing.
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 if event.delta.pixel_delta(window.line_height()) != Point::default() {
                     this.poke(cx);
                 }
@@ -1551,7 +1546,12 @@ impl Render for FullscreenView {
                                         .overflow_hidden()
                                 })
                                 .on_click(|_, _, cx| cx.stop_propagation())
-                                .child(self.aside.clone())
+                                .child(
+                                    self.aside
+                                        .clone()
+                                        .cached(gpui::StyleRefinement::default().size_full())
+                                        .island(),
+                                )
                                 .when(shown && !cornered, |this| {
                                     this.child(self.floating(hide, cx))
                                 })

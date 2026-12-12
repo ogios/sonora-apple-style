@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, Pixels, Point, Render, ScrollHandle,
-    ScrollWheelEvent, SharedString, WeakEntity, Window, div, point, px,
+    AnyElement, App, Context, Entity, FontWeight, Pixels, Point, Render, ScrollEvent, ScrollHandle,
+    SharedString, WeakEntity, Window, div, point, px,
 };
 
 use crate::chrome::Chrome;
@@ -536,12 +536,7 @@ impl ArtistView {
         self.release_padding_offset = offset;
     }
 
-    fn release_scroll(
-        &mut self,
-        event: &ScrollWheelEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn release_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let upward = event.delta.pixel_delta(window.line_height()).y;
         if upward <= Pixels::ZERO || self.release_padding <= Pixels::ZERO {
             return;
@@ -1171,7 +1166,7 @@ impl Render for ArtistView {
                 .px(inset)
                 .pt(inset + under)
                 .pb(inset)
-                .on_scroll_wheel(cx.listener(Self::release_scroll))
+                .on_scroll(cx.listener(Self::release_scroll))
                 .child(div().child(head).when(listed, |this| {
                     this.child(
                         div()

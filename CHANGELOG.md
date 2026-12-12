@@ -9,6 +9,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Limit the active window to 30, 60 or 90 FPS independently of the inactive window.
+- Rest the pointer on a NetEase album, artist or small playlist card to load it ahead of time.
+- Library playlists can show their last complete copy while newer tracks load.
+
+- NetEase Cloud Music refreshes your library when you return to Sonora and every five minutes
+  while signed in, so likes and saved albums from other devices appear automatically.
+
 - Open My Podcasts with NetEase Cloud Music to switch between followed, created and purchased
   podcasts and liked voices. Browse paged episodes and play or queue them.
 
@@ -115,6 +122,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Scrolling reuses visible song rows, and the player and lyrics can redraw independently of the page.
+
+- The equalizer does less work between adjustments, and the fullscreen background stops
+  drifting when you pause playback.
+- Cached pages reuse database connections. Lyrics are ranked in the background, and NetEase
+  skips lyric requests for songs that do not match.
+
 - Build optional profile-guided Linux releases from local browsing and playback workloads.
 - Scrolling cover grids uses less CPU time to prepare GPU draws, preserving artwork quality and
   transitions.
@@ -130,6 +144,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a gentle finish. Hover effects ease smoothly in both directions, including when interrupted.
 
 ### Fixed
+
+- Sonora uses less CPU while idle on audio outputs running at rates other than 48 kHz.
+
+- Selecting all songs in a long table no longer freezes the window.
+- Playback resumes after pausing in the last seconds of a song.
+- Lyrics can match songs with titles entirely in brackets, such as (Interlude).
 
 - Open NetEase Cloud Music playlists when the Linux client gateway is unavailable.
 

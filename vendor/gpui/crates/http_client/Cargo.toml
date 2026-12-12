@@ -1,9 +1,10 @@
 [package]
-name = "http_client"
-version = "0.1.0"
+name = "gpui_http_client"
+version = "0.3.0"
 edition.workspace = true
-publish = false
+publish = true
 license = "Apache-2.0"
+repository.workspace = true
 description = "A HTTP client library for Zed and GPUI"
 
 [lints]
@@ -11,18 +12,12 @@ workspace = true
 
 [features]
 test-support = ["dep:log"]
-github-download = [
-    "dep:async-compression",
-    "dep:async-fs",
-    "dep:async-tar",
-    "dep:sha2",
-    "dep:tempfile",
-    "dep:util",
-]
 
 [lib]
 path = "src/http_client.rs"
+test = false
 doctest = false
+name = "http_client"
 
 [dependencies]
 anyhow.workspace = true
@@ -36,12 +31,3 @@ serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
 url.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-log.workspace = true
-async-compression = { workspace = true, optional = true }
-util = { workspace = true, optional = true }
-async-fs = { workspace = true, optional = true }
-async-tar = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }

@@ -37,14 +37,6 @@ impl Styled for FadeLine {
     }
 }
 
-impl IntoElement for FadeLine {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl FadeLine {
     fn computed(&self) -> Style {
         // One grid column that may shrink to nothing lets the line count for its whole width

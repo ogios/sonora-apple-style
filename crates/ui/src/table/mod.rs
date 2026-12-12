@@ -2,7 +2,7 @@ mod layout;
 
 use std::cell::Cell as StdCell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::prelude::*;
@@ -76,6 +76,8 @@ pub struct Cell<F> {
     pub align: TextAlign,
     pub display: usize,
     pub row: usize,
+    /// The source evaluates this once per drawn row. Hidden thumbnails skip the lookup.
+    pub playing: bool,
 }
 
 impl<F> Cell<F> {
@@ -239,14 +241,15 @@ impl<S: TableSource> TableDelegate<S> {
         delegate
     }
 
-    fn measure(&mut self, window: &Window, cx: &App) {
+    /// Returns whether the language or font changed, even if the title widths match.
+    fn measure(&mut self, window: &Window, cx: &App) -> bool {
         let stamp = (
             i18n::language(),
             window.rem_size(),
             window.text_style().font_family,
         );
         if self.measured.as_ref() == Some(&stamp) {
-            return;
+            return false;
         }
         self.measured = Some(stamp);
 
@@ -256,12 +259,11 @@ impl<S: TableSource> TableDelegate<S> {
             .iter()
             .map(|spec| text_width(spec.label(), window))
             .collect();
-        if heads == self.heads {
-            return;
+        if heads != self.heads {
+            self.heads = heads;
+            self.relayout(cx);
         }
-
-        self.heads = heads;
-        self.relayout(cx);
+        true
     }
 
     pub fn source(&self) -> &S {
@@ -296,12 +298,32 @@ impl<S: TableSource> TableDelegate<S> {
         self.selected
     }
 
+    /// Returns marked rows in display order, followed by any hidden marks. Returns the caret's
+    /// row if there are no marks.
     pub fn picked(&self) -> Vec<usize> {
-        let mut rows: Vec<usize> = self.marked.iter().copied().collect();
-        if rows.is_empty() {
+        if self.marked.is_empty() {
             return self.selected.into_iter().collect();
         }
-        rows.sort_by_key(|row| self.display_of(*row).unwrap_or(usize::MAX));
+        if self.marked.len() == 1 {
+            return self.marked.iter().copied().collect();
+        }
+        let mut rows: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|row| self.marked.contains(row))
+            .collect();
+        if rows.len() < self.marked.len() {
+            let shown: HashSet<usize> = rows.iter().copied().collect();
+            let mut unshown: Vec<usize> = self
+                .marked
+                .iter()
+                .copied()
+                .filter(|row| !shown.contains(row))
+                .collect();
+            unshown.sort_unstable();
+            rows.extend(unshown);
+        }
         rows
     }
 
@@ -527,14 +549,10 @@ impl<S: TableSource> TableDelegate<S> {
         self.prune_selection();
     }
 
+    /// Keeps marks on rows the table shows and moves the caret if its mark is dropped.
     fn prune_selection(&mut self) {
-        let visible: HashSet<usize> = self
-            .marked
-            .iter()
-            .copied()
-            .filter(|row| self.display_of(*row).is_some())
-            .collect();
-        self.marked = visible;
+        self.marked
+            .retain(|&row| self.positions.get(row).is_some_and(Option::is_some));
         if self.selected.is_some_and(|row| !self.marked.contains(&row)) {
             self.selected = self.marked.iter().copied().next();
         }
@@ -625,7 +643,86 @@ struct Sizing {
     widths: Vec<Pixels>,
 }
 
+/// Only the cells move as a cached unit. Selection, hover, row menus and reveal
+/// transitions stay on the live wrapper so they never replay a stale hit target.
+struct RowCells<S: TableSource> {
+    table: gpui::WeakEntity<TableState<S>>,
+    look: CellLook,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CellLook {
+    display: usize,
+    row: usize,
+    height: Pixels,
+    playing: bool,
+    generation: u64,
+}
+
+impl<S: TableSource> Render for RowCells<S> {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(table) = self.table.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let look = self.look;
+        table.update(cx, |table, cx| {
+            let delegate = &table.delegate;
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .children(delegate.columns.iter().enumerate().map(|(ix, column)| {
+                    let cell = Cell {
+                        field: column.spec.field,
+                        width: delegate.inner_width(ix),
+                        height: look.height,
+                        align: column.spec.align,
+                        display: look.display,
+                        row: look.row,
+                        playing: look.playing,
+                    };
+                    delegate.source.cell(cell, cx)
+                }))
+                .into_any_element()
+        })
+    }
+}
+
+/// The header follows the table until pinned. Its listeners still belong to the table.
+struct TableHead<S: TableSource> {
+    table: gpui::WeakEntity<TableState<S>>,
+    look: HeadLook,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct HeadLook {
+    generation: u64,
+    height: Pixels,
+    corners: Corners<Pixels>,
+    stuck: bool,
+    frosted: bool,
+    bare: bool,
+}
+
+impl<S: TableSource> Render for TableHead<S> {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(table) = self.table.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let look = self.look;
+        table.update(cx, |table, cx| {
+            table
+                .header(look.height, look.corners, look.stuck, cx)
+                .into_any_element()
+        })
+    }
+}
+
 pub struct TableState<S: TableSource> {
+    head: Entity<TableHead<S>>,
+    /// Only rows in the virtualized range own a view, regardless of library size.
+    cells: HashMap<usize, Entity<RowCells<S>>>,
+    generation: u64,
     delegate: TableDelegate<S>,
     viewport: Viewport,
     corners: Corners<Pixels>,
@@ -648,7 +745,18 @@ impl<S: TableSource> Focusable for TableState<S> {
 
 impl<S: TableSource> TableState<S> {
     pub fn new(delegate: TableDelegate<S>, cx: &mut Context<Self>) -> Self {
+        let table = cx.weak_entity();
+        let head = cx.new(|_| TableHead {
+            table,
+            look: HeadLook::default(),
+        });
+        // Content and column changes notify the table. Scrolling only sets its viewport.
+        cx.observe_self(|this, _| this.generation = this.generation.wrapping_add(1))
+            .detach();
         Self {
+            head,
+            cells: HashMap::new(),
+            generation: 0,
             delegate,
             viewport: Viewport::default(),
             corners: Corners::default(),
@@ -708,7 +816,7 @@ impl<S: TableSource> TableState<S> {
     }
 
     fn fire_activate(&mut self, cx: &mut Context<Self>) {
-        if self.delegate.picked().len() != 1 {
+        if self.delegate.marked.len() > 1 {
             return;
         }
         let Some(row) = self.delegate.selected else {
@@ -721,7 +829,7 @@ impl<S: TableSource> TableState<S> {
     }
 
     fn fire_remove(&mut self, cx: &mut Context<Self>) {
-        if self.delegate.picked().is_empty() {
+        if self.delegate.selected.is_none() && self.delegate.marked.is_empty() {
             return;
         }
         cx.emit(TableEvent::Removed);
@@ -1149,7 +1257,7 @@ impl<S: TableSource> TableState<S> {
     }
 
     fn rows(
-        &self,
+        &mut self,
         head: Pixels,
         row_height: Pixels,
         leavers: &[f32],
@@ -1161,6 +1269,9 @@ impl<S: TableSource> TableState<S> {
         let first = self.viewport.first(head, row_height);
         let last = (first + self.viewport.rows(row_height)).min(count);
         let bottom = self.corners.bottom_left.max(self.corners.bottom_right);
+        let mut previous = std::mem::take(&mut self.cells);
+        let mut visible = HashMap::with_capacity(last.saturating_sub(first));
+        let table = cx.weak_entity();
         let marked = &self.delegate.marked;
         let bare = liquid(cx);
         let hover = match bare {
@@ -1193,20 +1304,29 @@ impl<S: TableSource> TableState<S> {
                 let lit = glow
                     .as_ref()
                     .and_then(|glow| glow.fill((playing && !bare).then_some(theme.muted), hover));
-                let cells: Vec<AnyElement> = (0..self.delegate.columns.len())
-                    .map(|ix| {
-                        let column = &self.delegate.columns[ix];
-                        let cell = Cell {
-                            field: column.spec.field,
-                            width: self.delegate.inner_width(ix),
-                            height: row_height,
-                            align: column.spec.align,
-                            display,
-                            row,
-                        };
-                        self.delegate.source.cell(cell, cx)
+                let look = CellLook {
+                    display,
+                    row,
+                    height: row_height,
+                    playing,
+                    generation: self.generation,
+                };
+                let view = previous.remove(&row).unwrap_or_else(|| {
+                    cx.new(|_| RowCells {
+                        table: table.clone(),
+                        look,
                     })
-                    .collect();
+                });
+                let changed = view.read(cx).look != look;
+                if changed {
+                    view.update(cx, |view, _| view.look = look);
+                }
+                let cells = view
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .movable()
+                    .stale(changed);
+                visible.insert(row, view);
 
                 div()
                     .id(("row", display))
@@ -1247,7 +1367,7 @@ impl<S: TableSource> TableState<S> {
                             this.delegate.pick(
                                 row,
                                 event.modifiers.shift,
-                                event.modifiers.secondary() && !event.modifiers.shift,
+                                event.modifiers.secondary(cx) && !event.modifiers.shift,
                             );
                             if event.click_count >= 2 {
                                 cx.emit(TableEvent::DoubleClicked(display));
@@ -1278,11 +1398,12 @@ impl<S: TableSource> TableState<S> {
                             }
                         }),
                     )
-                    .children(cells)
+                    .child(cells)
                     .when_some(crossing, crate::reveal::arriving)
                     .into_any_element()
             })
             .collect();
+        self.cells = visible;
         rows.extend(lingering);
         rows.extend(leavers.iter().enumerate().map(|(index, shows)| {
             self.skeleton(head, row_height, count + index, cx)
@@ -1320,6 +1441,7 @@ impl<S: TableSource> TableState<S> {
                     align: column.spec.align,
                     display,
                     row,
+                    playing: false,
                 };
                 cells.push(self.delegate.source.cell(cell, cx));
             }
@@ -1397,7 +1519,9 @@ fn sort_icon(direction: Option<Sort>) -> &'static str {
 
 impl<S: TableSource> Render for TableState<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.delegate.measure(window, cx);
+        if self.delegate.measure(window, cx) {
+            self.generation = self.generation.wrapping_add(1);
+        }
 
         let metrics = cx.theme().metrics;
         let row = row_height(window, cx);
@@ -1422,6 +1546,24 @@ impl<S: TableSource> Render for TableState<S> {
         // the rest. An opaque window keeps the page painted under it, which is what the
         // head's own alpha has always been mixed against.
         let frosted = blurring(cx);
+        let look = HeadLook {
+            generation: self.generation,
+            height: head,
+            corners: top,
+            stuck: pinned > Pixels::ZERO,
+            frosted,
+            bare: liquid(cx),
+        };
+        let changed = self.head.read(cx).look != look;
+        if changed {
+            self.head.update(cx, |view, _| view.look = look);
+        }
+        let header = self
+            .head
+            .clone()
+            .cached(StyleRefinement::default().w_full().h(head))
+            .movable()
+            .stale(changed);
         let backdrop = (!frosted && !cx.theme().transparent).then(|| cx.theme().background);
         let masked = match frosted {
             true => pinned,
@@ -1499,7 +1641,7 @@ impl<S: TableSource> Render for TableState<S> {
                     .when_some(backdrop, |this, backdrop| this.bg(backdrop))
                     .rounded_tl(top.top_left)
                     .rounded_tr(top.top_right)
-                    .child(self.header(head, top, pinned > Pixels::ZERO, cx)),
+                    .child(header),
             )
             .when_some(context_menu, |this, menu| this.child(menu))
     }

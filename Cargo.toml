@@ -43,8 +43,8 @@ fastrand = "2.5"
 futures = "0.3"
 gethostname = "1.1"
 fluent-bundle = "0.16"
-gpui = { git = "https://github.com/sonorahq/gpui", rev = "7eea897d4765f59dc9dac1ca468a91e84bb518a6" }
-gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "7eea897d4765f59dc9dac1ca468a91e84bb518a6", features = [
+gpui = { git = "https://github.com/sonorahq/gpui", rev = "c208660a094818e9c0e9aca8c9611568fc939ad3" }
+gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "c208660a094818e9c0e9aca8c9611568fc939ad3", features = [
   "font-kit",
   "wayland",
   "x11",
@@ -149,7 +149,7 @@ ring = "0.17"
 roxmltree = "0.21"
 rodio = { version = "0.22", default-features = false, features = ["playback"] }
 rtrb = "0.3"
-rusqlite = { version = "0.32" }
+rusqlite = { version = "0.32", features = ["release_memory"] }
 # Pinned exactly: a young crate, and the decoder every HE-AAC stream goes through.
 rusty_aac = { version = "=1.1.1", default-features = false }
 rustfft = "6.4"

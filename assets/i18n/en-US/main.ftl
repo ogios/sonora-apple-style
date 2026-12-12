@@ -649,6 +649,7 @@ settings-motion = Reduce motion
 settings-motion-detail = Skip interface animations and transitions
 settings-pace = Animation speed
 settings-pace-detail = How fast interface animations play
+settings-frame-cap = Limit active window frame rate
 settings-saver = Throttle inactive window
 settings-saver-detail = Changes apply after restarting Sonora.
 settings-corners = Corners

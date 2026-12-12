@@ -481,7 +481,7 @@ async fn engine_loop<F: Fetch>(
                             // already decoding, either still or through a gapless join
                             if joined {
                                 current = segued.take();
-                                watch_ahead(&fetch, &current, &ahead, &downloads, &mut watching);
+                                watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
                             }
                             jobs.send(Job::Resume).ok();
                             continue;
@@ -668,7 +668,7 @@ async fn engine_loop<F: Fetch>(
                 let before = current.clone();
                 settle(&mut current, join);
                 if current != before {
-                    watch_ahead(&fetch, &current, &ahead, &downloads, &mut watching);
+                    watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
                 }
             }
             done = downloaded.recv() => {
@@ -752,7 +752,7 @@ fn watch<F: Fetch>(
 fn watch_ahead<F: Fetch>(
     fetch: &Arc<F>,
     current: &Option<String>,
-    ahead: &Option<(String, F::Loaded)>,
+    ahead: &mut Option<(String, F::Loaded)>,
     downloads: &UnboundedSender<String>,
     watching: &mut Option<tokio::task::AbortHandle>,
 ) {
@@ -762,8 +762,8 @@ fn watch_ahead<F: Fetch>(
     let Some(id) = current.as_deref() else {
         return;
     };
-    if let Some((_, loaded)) = ahead.as_ref().filter(|(cached, _)| cached == id) {
-        *watching = Some(watch(fetch, id, loaded, downloads));
+    if let Some((_, loaded)) = ahead.take_if(|(cached, _)| cached == id) {
+        *watching = Some(watch(fetch, id, &loaded, downloads));
     }
 }
 
@@ -1060,7 +1060,8 @@ fn audio_loop<F: Fetch>(
                     paced.pause();
                 }
                 Job::Resume => {
-                    playing = current.is_some();
+                    // A pause can hold the buffered tail after the decoder has finished.
+                    playing = current.is_some() || joining.is_some();
                     if playing && paced.play().is_err() {
                         return;
                     }

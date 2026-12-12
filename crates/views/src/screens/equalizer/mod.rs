@@ -798,7 +798,7 @@ impl Render for EqualizerView {
                     .w_full()
                     .h(graph::height(room, cx))
                     .mt_3()
-                    .child(self.spectrum.clone().cached(layer()))
+                    .child(self.spectrum.clone().cached(layer()).island())
                     .child(self.graph.clone().cached(layer())),
             )
             .child(

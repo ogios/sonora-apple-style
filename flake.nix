@@ -415,7 +415,7 @@
                   )
                 }''${GST_PLUGIN_SYSTEM_PATH_1_0:+:$GST_PLUGIN_SYSTEM_PATH_1_0}"
               ''
-              # gpui_apple compiles its shaders with `xcrun -sdk macosx metal` at build
+              # gpui_platform_apple compiles its shaders with `xcrun -sdk macosx metal` at build
               # time. The Nix Apple SDK has no Metal toolchain, so hand xcrun back to the
               # installed Xcode. Clang follows DEVELOPER_DIR too and then reads Xcode's C
               # headers beside the Nix libc++, which breaks any C++ a build script compiles,

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, Entity, SharedString, Task};
 use music::{
@@ -15,6 +15,8 @@ use crate::snapshot::{Kind, Remembered, Snapshots};
 use crate::{
     Io, Network, Outcome, Session, SessionEvent, SessionState, Target, Toast, Toasts, join, mosaic,
 };
+
+const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 const FATAL: [LibraryPart; 3] = [
     LibraryPart::Tracks,
@@ -1081,6 +1083,8 @@ impl gpui::EventEmitter<LibraryEvent> for Library {}
 
 pub struct Library {
     shelves: [Held; 2],
+    auto_refresh: Option<Task<()>>,
+    last_streaming_load: Option<Instant>,
     session: Entity<Session>,
     io: Io,
     playlist_task: Option<Task<()>>,
@@ -1121,6 +1125,7 @@ impl Library {
     ) -> Self {
         cx.subscribe(&session, |this, session, event, cx| match event {
             SessionEvent::SignedIn => {
+                this.schedule_refresh(cx);
                 this.epochs[Shelf::Streaming.slot()] += 1;
                 this.pin_task = None;
                 if !session.read(cx).authenticated() {
@@ -1148,6 +1153,7 @@ impl Library {
                 this.load(Shelf::Streaming, cx);
             }
             SessionEvent::SignedOut => {
+                this.auto_refresh = None;
                 this.epochs[Shelf::Streaming.slot()] += 1;
                 this.sweeps.clear();
                 this.gathering.clear();
@@ -1169,8 +1175,9 @@ impl Library {
                 cx.notify();
             }
             // What was loaded stays up, read through the downloads filter.
-            SessionEvent::WentOffline => {}
+            SessionEvent::WentOffline => this.auto_refresh = None,
             SessionEvent::Reconnected => {
+                this.schedule_refresh(cx);
                 if matches!(this.held(Shelf::Streaming).state, LibraryState::Failed(_)) {
                     this.load(Shelf::Streaming, cx);
                 }
@@ -1200,6 +1207,8 @@ impl Library {
 
         let mut library = Self {
             shelves: [Held::empty(), Held::empty()],
+            auto_refresh: None,
+            last_streaming_load: None,
             session,
             io,
             playlist_task: None,
@@ -2603,6 +2612,47 @@ impl Library {
         }
     }
 
+    /// Ties periodic library reads to the current authenticated provider session.
+    fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
+        self.auto_refresh = None;
+        let session = self.session.read(cx);
+        if !session.authenticated() {
+            return;
+        }
+        let Some(interval) = session
+            .client()
+            .and_then(|client| client.library_refresh_interval())
+        else {
+            return;
+        };
+        self.auto_refresh = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                if this.update(cx, |this, cx| this.refresh_if_due(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Checks for external changes while keeping recent reads and pending edits in place.
+    pub fn refresh_if_due(&mut self, cx: &mut Context<Self>) {
+        if self.auto_refresh.is_none()
+            || !self.held(Shelf::Streaming).awaited.is_empty()
+            || self
+                .last_streaming_load
+                .is_some_and(|last| last.elapsed() < AUTO_REFRESH_COOLDOWN)
+            || !self.pending.is_empty()
+            || !self.pending_albums.is_empty()
+            || !self.pending_artists.is_empty()
+            || !self.pending_library.is_empty()
+            || self.playlist_task.is_some()
+        {
+            return;
+        }
+        self.refresh(Shelf::Streaming, cx);
+    }
+
     /// Loads a shelf again from its provider. A shelf that is showing rows keeps them, each part
     /// until all of its new rows have arrived, and its old problems are dropped so the fresh rows
     /// can be snapshotted.
@@ -2643,6 +2693,9 @@ impl Library {
         };
         let shape = session.shape_of(shelf);
 
+        if shelf == Shelf::Streaming {
+            self.last_streaming_load = Some(Instant::now());
+        }
         let held = self.held_mut(shelf);
         held.shape = shape;
         held.awaited = LibraryPart::ALL.to_vec();

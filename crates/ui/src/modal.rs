@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Div, ElementId, Entity, FontWeight, Global, MouseButton, Pixels, Point,
-    ScrollWheelEvent, SharedString, StyleRefinement, Window, anchored, deferred, div, point,
+    ScrollEvent, SharedString, StyleRefinement, Window, anchored, deferred, div, point,
 };
 
 use crate::button::Button;
@@ -250,9 +250,9 @@ impl RenderOnce for Modal {
                                         .pb(tail)
                                         .overflow_y_scroll()
                                         .track_scroll(scroller.read(cx).scroll())
-                                        .on_scroll_wheel({
+                                        .on_scroll({
                                             let gliding = scroller.clone();
-                                            move |event: &ScrollWheelEvent, window, cx| {
+                                            move |event: &ScrollEvent, window, cx| {
                                                 if event.delta.precise() {
                                                     return;
                                                 }

@@ -8,6 +8,7 @@ use music::{
 };
 use tokio::task::AbortHandle;
 
+use crate::snapshot::PlaylistPage;
 use crate::{
     Io, Library, LibraryEvent, Network, Session, SessionEvent, SessionState, Sonora, join, mosaic,
 };
@@ -71,6 +72,7 @@ pub struct Detail {
     library: Entity<Library>,
     io: Io,
     task: Option<Task<()>>,
+    preview: Option<Task<()>>,
     request: Option<AbortHandle>,
     fill: Option<Task<()>>,
     filling_request: Option<AbortHandle>,
@@ -246,6 +248,7 @@ impl Detail {
             library,
             io,
             task: None,
+            preview: None,
             request: None,
             fill: None,
             filling_request: None,
@@ -355,6 +358,7 @@ impl Detail {
                             playlist.track_count = this.tracks.len() as u32;
                             this.header = Some(playlist_header(playlist));
                         }
+                        this.keep_page(cx);
                     }
                     Err(error) => {
                         this.more_failed = true;
@@ -491,12 +495,64 @@ impl Detail {
         };
         if let Some(cached) = cached {
             self.adopt(cached, cx);
+            self.keep_page(cx);
             cx.notify();
             return true;
         }
 
         self.load(kind, id.to_owned(), false, cx);
         true
+    }
+
+    /// Only keep streaming playlists in the signed-in user's library.
+    fn page(&self, cx: &App) -> Option<PlaylistPage> {
+        let id = self.id.as_deref()?;
+        if self.kind != Some(Collection::Playlist) || music::is_local_id(id) {
+            return None;
+        }
+        self.library.read(cx).playlist(id)?;
+        let session = self.session.read(cx);
+        let SessionState::SignedIn(account) = session.state() else {
+            return None;
+        };
+        if account.id.is_empty() {
+            return None;
+        }
+        Some(PlaylistPage::new(session.slug_for(id)?, &account.id, id))
+    }
+
+    /// Continuations belong to the live request. Persist only fully loaded rows.
+    fn keep_page(&self, cx: &App) {
+        if self.continuation.is_some() {
+            return;
+        }
+        let (Some(playlist), Some(page)) = (self.playlist.clone(), self.page(cx)) else {
+            return;
+        };
+        let tracks = self.tracks.clone();
+        drop(
+            self.io
+                .spawn_blocking(move || page.keep(&playlist, &tracks)),
+        );
+    }
+
+    /// Race the cached rows against the provider. The live reply or closing the page
+    /// cancels this task so a slow disk read can never overwrite newer rows.
+    fn preview_page(&mut self, page: PlaylistPage, cx: &mut Context<Self>) {
+        let read = self.io.spawn_blocking(move || page.read());
+        self.preview = Some(cx.spawn(async move |this, cx| {
+            let Ok(Some(page)) = read.await else { return };
+            this.update(cx, |this, cx| {
+                if this.id.as_ref() != Some(&page.playlist.id) || !this.loading {
+                    return;
+                }
+                this.loading = false;
+                this.loaded = true;
+                this.tracks = SharedTracks(TrackStorage::Playlist(Arc::new(page)));
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Fetches the page from the catalog. A `fresh` load drops the cached page first, and an
@@ -507,6 +563,13 @@ impl Detail {
             return;
         };
 
+        self.preview = None;
+        if !fresh
+            && !self.loaded
+            && let Some(page) = self.page(cx)
+        {
+            self.preview_page(page, cx);
+        }
         self.loading = true;
         self.error = None;
         cx.notify();
@@ -537,10 +600,19 @@ impl Detail {
             let loaded = join(request).await;
 
             this.update(cx, |this, cx| {
+                this.preview = None;
                 this.loading = false;
                 this.request = None;
                 match crate::settled(loaded, cx) {
-                    Ok(detail) => this.adopt(detail, cx),
+                    Ok(detail) => {
+                        this.adopt(detail, cx);
+                        this.keep_page(cx);
+                    }
+                    Err(reason) if this.loaded && !this.tracks.is_empty() => {
+                        log::warn!(
+                            "detail: keeping the displayed page after refresh failed: {reason}"
+                        );
+                    }
                     Err(reason) => match kept(kind, &id, cx) {
                         Some(kept) => this.adopt(kept, cx),
                         None => this.error = Some(reason),
@@ -635,6 +707,7 @@ impl Detail {
     }
 
     fn clear(&mut self) {
+        self.preview = None;
         self.task = None;
         self.fill = None;
         if let Some(request) = self.request.take() {

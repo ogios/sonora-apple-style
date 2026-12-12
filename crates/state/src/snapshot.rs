@@ -1,11 +1,57 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use music::{Album, Playlist, SavedArtist, Shape, Track};
+use music::{Album, Playlist, PlaylistDetail, SavedArtist, Shape, Track};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::library::LibraryPart;
+
+/// One account's last complete copy of a library playlist. The provider prefix lets
+/// sign-out remove these alongside the library snapshots. All SQLite and JSON work blocks.
+#[derive(Clone)]
+pub(crate) struct PlaylistPage {
+    key: String,
+    started: i64,
+}
+
+impl PlaylistPage {
+    pub(crate) fn new(provider: &str, account: &str, id: &str) -> Self {
+        Self {
+            key: format!("{provider}/playlist-pages/{}:{account}/{id}", account.len()),
+            started: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as i64,
+        }
+    }
+
+    pub(crate) fn read(&self) -> Option<PlaylistDetail> {
+        let (playlist, tracks) = storage::Cache::standard()
+            .read(&self.key, |text| {
+                serde_json::from_str::<(Playlist, Vec<Track>)>(text)
+            })
+            .inspect_err(|error| log::warn!("detail: cannot read cached playlist: {error:#}"))
+            .ok()??
+            .ok()?;
+        Some(PlaylistDetail {
+            playlist,
+            tracks,
+            continuation: None,
+        })
+    }
+
+    pub(crate) fn keep(&self, playlist: &Playlist, tracks: &[Track]) {
+        let saved = serde_json::to_string(&(playlist, tracks))
+            .map_err(anyhow::Error::from)
+            .and_then(|text| {
+                storage::Cache::standard().write_newer(&self.key, &text, self.started)
+            });
+        if let Err(error) = saved {
+            log::warn!("detail: cannot cache playlist: {error:#}");
+        }
+    }
+}
 
 /// Which of a shelf's two lists a snapshot holds. `Listed` is what the page shows; `Starred` is
 /// the favorites a catalog shelf keeps beside it, which the hearts and the favorites filter

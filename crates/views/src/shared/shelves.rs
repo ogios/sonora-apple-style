@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, EntityId, Pixels, Point, ScrollHandle,
-    ScrollWheelEvent, SharedString, WeakEntity, Window, div, point, px,
+    AnyElement, App, Context, Div, ElementId, Entity, EntityId, Pixels, Point, ScrollEvent,
+    ScrollHandle, SharedString, WeakEntity, Window, div, point, px,
 };
 use std::rc::Rc;
 
@@ -236,10 +236,10 @@ impl Shelves {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&handle)
-                    .on_scroll_wheel({
+                    .on_scroll({
                         let scroll = handle.clone();
                         let glide = glide.clone();
-                        move |event: &ScrollWheelEvent, window, _| {
+                        move |event: &ScrollEvent, window, _| {
                             if !sideways(event) {
                                 return;
                             }
@@ -539,7 +539,7 @@ impl Rail {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
-                    .on_scroll_wheel(move |event: &ScrollWheelEvent, window, _| {
+                    .on_scroll(move |event: &ScrollEvent, window, _| {
                         if !sideways(event) {
                             return;
                         }
@@ -687,7 +687,7 @@ fn slot(kind: &'static str, place: usize) -> ElementId {
 
 /// Whether a wheel event should glide a rail. Only a notched wheel moving sideways does, since a
 /// trackpad scrolls the rail itself and a vertical notch belongs to the page.
-fn sideways(event: &ScrollWheelEvent) -> bool {
+fn sideways(event: &ScrollEvent) -> bool {
     !event.delta.precise() && event.delta.pixel_delta(px(1.)).x != Pixels::ZERO
 }
 

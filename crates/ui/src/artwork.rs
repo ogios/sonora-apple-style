@@ -965,14 +965,6 @@ impl Prefetch {
     }
 }
 
-impl IntoElement for Prefetch {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Prefetch {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1567,7 +1559,7 @@ fn banner_frame(image: &RenderImage, started: Instant, window: &mut Window, cx: 
 fn refined<T: Styled + InteractiveElement>(mut element: T, mut caller: Interactivity) -> T {
     let mut style = std::mem::take(element.style());
     style.refine(&caller.base_style);
-    *caller.base_style = style;
+    caller.base_style = style;
     *element.interactivity() = caller;
     element
 }

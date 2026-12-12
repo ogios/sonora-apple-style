@@ -429,7 +429,10 @@ impl TrackSource {
     }
 
     fn index_cell(&self, cell: &Cell<TrackField>, track: &Track, cx: &App) -> AnyElement {
-        let playing = self.now_playing(cell.row, cx);
+        let playing = match cell.playing {
+            true => self.playback.read(cx).control(),
+            false => None,
+        };
         let playable = self.plays_now(track, cx);
         let (preload, press) = match playable {
             false => (None, None),
@@ -726,13 +729,17 @@ impl TableSource for TrackSource {
             return cells::blank(&cell);
         };
 
+        // Offscreen thumbnail prefetch needs neither playback state nor text styling.
+        if cell.field == TrackField::Cover {
+            return cells::artwork(&cell, track.cover.clone());
+        }
         if cell.field == TrackField::Index {
             return self.index_cell(&cell, track, cx);
         }
         let faded = muted.opacity(0.5);
         // Under Liquid Glass the song playing now is told by its text in the accent colour,
         // Cider's way, rather than by a lit row.
-        let current = ui::liquid(cx) && self.now_playing(cell.row, cx).is_some();
+        let current = ui::liquid(cx) && cell.playing;
         let accent = ui::accent_text(cx);
         let (title, detail) = match (current, self.plays_now(track, cx)) {
             (true, _) => (Some(accent), accent.opacity(CURRENT_DETAIL)),
@@ -741,7 +748,6 @@ impl TableSource for TrackSource {
         };
 
         match cell.field {
-            TrackField::Cover => cells::artwork(&cell, track.cover.clone()),
             TrackField::Title => self.title_cell(&cell, track, title, cx),
             TrackField::Artists => self.artist_cell(&cell, track, detail),
             TrackField::Album => self.album_cell(&cell, track, detail),
@@ -764,7 +770,7 @@ impl TableSource for TrackSource {
                 detail,
             ),
             TrackField::Duration => cells::length(&cell, track.duration, detail),
-            TrackField::Index => cells::blank(&cell),
+            TrackField::Index | TrackField::Cover => cells::blank(&cell),
         }
     }
 

@@ -161,7 +161,7 @@ fn main() {
                     cx.new(|cx| Gallery::new(cx.entity_id(), cx))
                 },
             )
-            .expect("cannot open the window");
+            .detach_and_log_err(cx);
 
             cx.activate(true);
         });

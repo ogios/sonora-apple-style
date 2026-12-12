@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::rc::Rc;
 use std::{collections::HashMap, ops::Range};
@@ -68,6 +68,8 @@ const TAIL_ROWS: usize = 1;
 const BLUR: f32 = 0.13;
 const BACKGROUND_SINGING_BLUR: Pixels = px(0.75);
 const VEIL: f32 = 0.3;
+/// Match the colour channel precision so sub-byte changes reuse the blurred layer.
+const VEIL_STEPS: f32 = 255.;
 const HAZE: f32 = 0.45;
 const VERSE_FADE: f32 = 1.25;
 const PAST: f32 = 0.4;
@@ -464,6 +466,8 @@ pub(crate) struct Aside {
     lyrics_wrap_width: Option<Pixels>,
     lyrics_wrap_size: Option<Pixels>,
     lyrics_wraps: HashMap<usize, Wrapped>,
+    /// Measured primary lanes in the current viewport, keyed by verse rather than text.
+    resting_lanes: HashMap<usize, Entity<RestingLane>>,
     lane_rooms: HashMap<usize, Pixels>,
     seen: Pixels,
     flying: bool,
@@ -566,6 +570,7 @@ impl Aside {
             lyrics_wrap_width: None,
             lyrics_wrap_size: None,
             lyrics_wraps: HashMap::new(),
+            resting_lanes: HashMap::new(),
             lane_rooms: HashMap::new(),
             seen: px(0.),
             flying: false,
@@ -734,6 +739,7 @@ impl Aside {
 
     fn forget_measurements(&mut self) {
         self.lyrics_wraps.clear();
+        self.resting_lanes.clear();
         self.lane_rooms.clear();
         self.drifts.clear();
         self.sheet_layout = None;
@@ -1560,6 +1566,12 @@ impl Aside {
             scale: window.scale_factor(),
             font: font_key(self.settings.read(cx).font()),
         };
+        if self
+            .sheet_layout
+            .is_some_and(|last| last.font != layout.font || last.scale != layout.scale)
+        {
+            self.forget_measurements();
+        }
         let measured = self.laid.replace(false) && self.sheet_layout == Some(layout);
         self.sheet_layout = Some(layout);
         std::mem::swap(&mut self.settled, &mut self.was_settled);
@@ -1673,7 +1685,7 @@ impl Aside {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.seek_verse(notes_row, instrumental_start, cx);
                         }))
-                        .when(softness > 0., |this| this.opacity(1. - VEIL * softness))
+                        .when(softness > 0., |this| this.opacity(veil(softness)))
                         .map(|this| match stepped(blur * softness) {
                             soft if soft > HAZE_LEAST => this.blur(soft),
                             _ => this,
@@ -1715,6 +1727,7 @@ impl Aside {
                         });
                     self.settled.push(settled);
                     if let Some(place) = spared {
+                        self.resting_lanes.remove(&index);
                         rendered.push(
                             div()
                                 .flex_none()
@@ -1773,8 +1786,21 @@ impl Aside {
                             karaoke_lane(plan, line.start, words, position, verse, line.voice, sung)
                                 .into_any_element()
                         }
+                        (_, _, Some(plan)) if settled && !plan.text.is_empty() => {
+                            let lane = self.resting_lanes.entry(index).or_insert_with(|| {
+                                cx.new(|_| RestingLane {
+                                    rows: plan.text.clone(),
+                                    voice: line.voice,
+                                })
+                            });
+                            let height = active_size * ui::LEADING * plan.text.len() as f32;
+                            lane.clone()
+                                .cached(gpui::StyleRefinement::default().w_full().h(height))
+                                .movable()
+                                .into_any_element()
+                        }
                         (_, _, Some(plan)) => {
-                            fixed_lyrics_lane(&plan.text, line.voice, sung).into_any_element()
+                            fixed_lyrics_lane(&plan.text, line.voice, Some(sung)).into_any_element()
                         }
                         _ => div()
                             .child(SharedString::from(line.text.clone()))
@@ -1896,7 +1922,7 @@ impl Aside {
                         .child(content);
 
                     let verse_line = verse_line
-                        .when(softness > 0., |this| this.opacity(1. - VEIL * softness))
+                        .when(softness > 0., |this| this.opacity(veil(softness)))
                         .map(|this| match stepped(row_blur * softness) {
                             soft if soft > HAZE_LEAST => this.blur(soft),
                             _ => this,
@@ -2585,18 +2611,34 @@ fn source_link(name: SharedString, to: Destination, cx: &App) -> impl IntoElemen
         .child(fade_line(name))
 }
 
-fn fixed_lyrics_lane(rows: &[SharedString], voice: Voice, sung: Sung) -> Div {
+/// Replays the shaped text while its parent moves, blurs or handles pointer input.
+/// The parent owns the font, colour and line height; animated lanes use the live path.
+struct RestingLane {
+    rows: Vec<SharedString>,
+    voice: Voice,
+}
+
+impl Render for RestingLane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fixed_lyrics_lane(&self.rows, self.voice, None)
+    }
+}
+
+fn veil(softness: f32) -> f32 {
+    ((1. - VEIL * softness) * VEIL_STEPS).round() / VEIL_STEPS
+}
+
+fn fixed_lyrics_lane(rows: &[SharedString], voice: Voice, sung: Option<Sung>) -> Div {
     div()
         .flex()
         .flex_col()
         .children(rows.iter().map(move |row| {
-            lifted(
-                div()
-                    .w_full()
-                    .when(!voice.lead(), |this| this.text_right())
-                    .child(row.clone()),
-                sung,
-            )
+            div()
+                .w_full()
+                .when(!voice.lead(), |this| this.text_right())
+                .whitespace_nowrap()
+                .child(row.clone())
+                .when_some(sung, lifted)
         }))
 }
 
@@ -2646,7 +2688,11 @@ pub(crate) fn verse(
             line.voice,
             sung,
         ),
-        _ => fixed_lyrics_lane(&[SharedString::from(line.text.clone())], line.voice, sung),
+        _ => fixed_lyrics_lane(
+            &[SharedString::from(line.text.clone())],
+            line.voice,
+            Some(sung),
+        ),
     };
     let active_size = active_verse_size(look.size);
     let haze = match effects() {
@@ -2677,7 +2723,7 @@ pub(crate) fn verse(
                     |this, text| this.child(romanized_lyrics_lane(text, look.lane, &theme)),
                 ),
         )
-        .when(haze > 0., |this| this.opacity(1. - VEIL * haze))
+        .when(haze > 0., |this| this.opacity(veil(haze)))
         .map(|this| match look.size * BLUR * haze {
             soft if soft > HAZE_LEAST => this.blur(soft),
             _ => this,
@@ -2703,6 +2749,7 @@ fn loose_plan(line: &str, words: &[music::LyricsWord]) -> Wrapped {
         .collect::<Vec<_>>();
     let spoken = parts.iter().map(|(_, word)| *word).collect::<Vec<_>>();
     Wrapped {
+        windows: OnceCell::new(),
         spans: Vec::new(),
         evenly: evenly_filled(&fragments, &spoken),
         fragments,
@@ -2729,12 +2776,14 @@ fn karaoke_lane(
         evenly,
         ..
     } = plan;
-    let windows = (0..words.len())
-        .map(|word| {
-            let (start, end) = karaoke_window(line_start, words, word);
-            (start, end, word + 1 >= words.len())
-        })
-        .collect::<Vec<_>>();
+    let windows = plan.windows.get_or_init(|| {
+        (0..words.len())
+            .map(|word| {
+                let (start, end) = karaoke_window(line_start, words, word);
+                (start, end, word + 1 >= words.len())
+            })
+            .collect::<Vec<_>>()
+    });
     let sweep = |word: usize| match (windows.get(word), evenly.get(word)) {
         (Some(&(start, end, _)), Some(true)) => progress_between(start, end, position),
         (Some(&(start, end, tail)), _) => swept(start, end, position, tail),
@@ -2774,7 +2823,7 @@ fn karaoke_lane(
             .flex_col()
             .text_left()
             .children((0..plan.rows.len()).map(|row| {
-                let reveal = revealed(plan, row, &windows, position, edge_fade);
+                let reveal = revealed(plan, row, windows, position, edge_fade);
                 lifted(
                     div()
                         .flex()
@@ -2812,10 +2861,13 @@ struct Reveal {
     landing: f32,
 }
 
+/// Start, end and whether to use the final word's easing.
+type WordWindow = (std::time::Duration, std::time::Duration, bool);
+
 fn revealed(
     plan: &Wrapped,
     row: usize,
-    windows: &[(std::time::Duration, std::time::Duration, bool)],
+    windows: &[WordWindow],
     position: std::time::Duration,
     fade: Pixels,
 ) -> Reveal {
@@ -3149,6 +3201,8 @@ fn plain_lyrics_fragments(line: &str) -> Vec<String> {
 // everything a line needs to lay out and light up, measured once per width
 #[derive(Clone)]
 struct Wrapped {
+    /// Resolve word timings only when the line starts to sing, once per wrap plan.
+    windows: OnceCell<Vec<WordWindow>>,
     fragments: Vec<SharedString>,
     spoken: Vec<usize>,
     rows: Vec<Range<usize>>,
@@ -3220,6 +3274,7 @@ fn lyrics_wrap_rows(
         .collect::<Vec<_>>();
 
     Some(Wrapped {
+        windows: OnceCell::new(),
         spans: word_spans(&spoken, &widths),
         evenly: evenly_filled(&fragments, &spoken),
         fragments,

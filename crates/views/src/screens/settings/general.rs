@@ -26,6 +26,7 @@ impl SettingsView {
             Group::new("settings-group-motion", "icons/loader-circle.svg").rows([
                 Slot::Motion,
                 Slot::Pace,
+                Slot::FrameCap,
                 Slot::Saver,
             ]),
             Group::new("settings-group-context-menus", "icons/list.svg").rows([Slot::AdaptiveMenu]),
@@ -306,22 +307,28 @@ impl SettingsView {
         self.row(t!("settings-pace"), choices.into_any_element())
     }
 
-    pub(super) fn saver_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.settings.read(cx).saver();
+    pub(super) fn saver_row(&self, active: bool, cx: &mut Context<Self>) -> AnyElement {
+        let settings = self.settings.read(cx);
+        let (id, label, current) = match active {
+            true => ("frame-cap", t!("settings-frame-cap"), settings.frame_cap()),
+            false => ("saver", t!("settings-saver"), settings.saver()),
+        };
 
         let choices = segmented(
-            "saver",
+            id,
             Saver::ALL.map(|choice| (choice, choice.label())),
             current,
-            cx.listener(|this, choice: &Saver, _, cx| {
+            cx.listener(move |this, choice: &Saver, _, cx| {
                 let choice = *choice;
-                this.settings
-                    .update(cx, |settings, cx| settings.set_saver(choice, cx));
+                this.settings.update(cx, |settings, cx| match active {
+                    true => settings.set_frame_cap(choice, cx),
+                    false => settings.set_saver(choice, cx),
+                });
                 cx.notify();
             }),
         );
 
-        super::Row::new(t!("settings-saver"), choices.into_any_element())
+        super::Row::new(label, choices.into_any_element())
             .detail(t!("settings-saver-detail"))
             .into_any_element()
     }

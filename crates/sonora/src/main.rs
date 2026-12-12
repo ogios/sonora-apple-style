@@ -329,6 +329,7 @@ fn show_window(cx: &mut App) {
 
 fn open_window(cx: &mut App) {
     let Sonora {
+        ahead: _,
         session,
         cover: _,
         devices: _,
@@ -371,6 +372,7 @@ fn open_window(cx: &mut App) {
 
     let settings = Sonora::global(cx).settings.read(cx);
     let saver = settings.saver();
+    let frame_cap = settings.frame_cap();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let decorations = settings.window_decorations();
     #[cfg(target_os = "macos")]
@@ -380,7 +382,7 @@ fn open_window(cx: &mut App) {
     let look = settings.look();
     let background = ui::backdrop(look.blur_window, look.transparent);
 
-    cx.open_window(
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(placement),
             display_id,
@@ -390,6 +392,8 @@ fn open_window(cx: &mut App) {
                 appears_transparent: true,
                 traffic_light_position: Some(traffic_lights),
             }),
+            frame_interval: frame_cap.interval(),
+            low_power_frame_interval: None,
             inactive_frame_interval: saver.interval(),
             is_movable: true,
             is_resizable: true,
@@ -416,8 +420,10 @@ fn open_window(cx: &mut App) {
             state::remember_window(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))
         },
-    )
-    .expect("failed to open window");
+    );
+    // gpui opens the window on the app's next turn, and Sonora cannot run without it.
+    cx.spawn(async move |_| opening.await.expect("failed to open window"))
+        .detach();
 }
 
 // DWM only offers two rounded presets (no arbitrary radius), so the four `Rounding` choices

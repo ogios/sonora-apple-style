@@ -645,6 +645,7 @@ settings-motion = 减少动画
 settings-motion-detail = 跳过界面动画和过渡效果
 settings-pace = 动画速度
 settings-pace-detail = 界面动画的播放速度
+settings-frame-cap = 限制前台窗口帧率
 settings-saver = 限制非活动窗口帧率
 settings-saver-detail = 更改将在重启 Sonora 后生效。
 settings-corners = 圆角

@@ -518,6 +518,7 @@ struct Appearance {
     controls_on_left: bool,
     reduce_motion: String,
     motion_pace: String,
+    frame_cap: String,
     battery_saver: String,
     theme_overrides: ThemeOverrides,
     fullscreen_controls_autohide: String,
@@ -868,6 +869,7 @@ impl Default for Appearance {
             controls_on_left: false,
             reduce_motion: Stillness::default().id().to_owned(),
             motion_pace: Pace::default().id().to_owned(),
+            frame_cap: Saver::default().id().to_owned(),
             battery_saver: Saver::default().id().to_owned(),
             theme_overrides: ThemeOverrides::default(),
             fullscreen_controls_autohide: FullscreenControlsAutohide::Automatic.id().to_owned(),
@@ -1412,6 +1414,10 @@ impl AppSettings {
 
     pub fn pace(&self) -> Pace {
         Pace::from_id(&self.values.appearance.motion_pace)
+    }
+
+    pub fn frame_cap(&self) -> Saver {
+        Saver::from_id(&self.values.appearance.frame_cap)
     }
 
     pub fn saver(&self) -> Saver {
@@ -2217,6 +2223,13 @@ impl AppSettings {
         }
         self.state.system_theme = kind.id().to_owned();
         self.schedule_state_save(cx);
+    }
+
+    pub fn set_frame_cap(&mut self, cap: Saver, cx: &mut Context<Self>) {
+        if self.frame_cap() != cap {
+            self.values.appearance.frame_cap = cap.id().to_owned();
+            self.schedule_save(cx);
+        }
     }
 
     pub fn set_saver(&mut self, saver: Saver, cx: &mut Context<Self>) {

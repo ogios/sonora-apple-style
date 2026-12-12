@@ -1,3 +1,4 @@
+mod ahead;
 mod artist;
 mod catalog;
 mod cover;
@@ -43,6 +44,7 @@ mod vault;
 mod wake;
 mod window_shape;
 
+pub use ahead::{Ahead, Peek};
 pub use artist::{ArtistDetail, ArtistDetailEvent};
 pub use cover::Cover;
 pub use detail::{Collection, Detail, Header};
@@ -191,6 +193,7 @@ pub struct Sonora {
     pub drm: Entity<Drm>,
     pub equalizer: Entity<Equalizer>,
     pub library: Entity<Library>,
+    pub ahead: Entity<Ahead>,
     pub links: Entity<Links>,
     pub history: Entity<History>,
     pub lyrics: Entity<Lyrics>,
@@ -358,7 +361,9 @@ pub fn init(
         cx,
     );
 
+    let ahead = cx.new(|cx| Ahead::new(session.clone(), cx));
     cx.set_global(Sonora {
+        ahead,
         session,
         cover,
         devices,

@@ -15,6 +15,7 @@ use crate::{Lyrics, LyricsHit, LyricsLine, LyricsQuery, LyricsWord};
 pub const LOCAL: &str = "Local";
 
 const CLOSE_ENOUGH: u64 = 3;
+const VARIATION_SELECTORS: [char; 2] = ['\u{fe0e}', '\u{fe0f}'];
 const WAY_OFF: u64 = 10;
 const TITLE: u32 = 40;
 const ARTIST: u32 = 30;
@@ -114,10 +115,20 @@ pub fn instrumental(query: &LyricsQuery, hits: &[LyricsHit]) -> bool {
 /// Whether a hit is for the queried track at all: the same title and artist, and a length close
 /// enough when both are known. Ranking and the instrumental check never look at any other hit.
 pub fn matched(query: &LyricsQuery, hit: &LyricsHit) -> bool {
-    if !alike(&hit.title, &query.title) || !artists_alike(&hit.artist, &query.artist) {
+    matches(query, &hit.title, &hit.artist, hit.duration)
+}
+
+/// Checks candidate metadata before a provider spends a request on the lyrics.
+pub(crate) fn matches(
+    query: &LyricsQuery,
+    title: &str,
+    artist: &str,
+    duration: Option<Duration>,
+) -> bool {
+    if !alike(title, &query.title) || !artists_alike(artist, &query.artist) {
         return false;
     }
-    hit.duration.is_none_or(|duration| {
+    duration.is_none_or(|duration| {
         query.duration.is_zero() || duration.as_secs().abs_diff(query.duration.as_secs()) <= WAY_OFF
     })
 }
@@ -284,23 +295,48 @@ fn artist_names(artists: &str) -> impl Iterator<Item = &str> {
         .filter(|artist| !artist.is_empty())
 }
 
+/// A title or name folded for comparison: the lowercase letters and digits outside brackets and
+/// before any ` - ` suffix. A name wholly in brackets, such as `(Interlude)`, keeps the outermost
+/// text they hold, and one with no letter or digit, such as `☆♥`, keeps its other visible
+/// characters instead, so each still matches itself.
 pub(super) fn undecorated(text: &str) -> String {
     let text = text.split(" - ").next().unwrap_or(text);
     let mut depth = 0usize;
-    text.chars()
-        .filter(|letter| match letter {
+    let nested: Vec<(usize, char)> = text
+        .chars()
+        .filter_map(|letter| match letter {
             '(' | '[' => {
                 depth += 1;
-                false
+                None
             }
             ')' | ']' => {
                 depth = depth.saturating_sub(1);
-                false
+                None
             }
-            _ => depth == 0,
+            _ => Some((depth, letter)),
         })
+        .collect();
+    let shallowest = nested
+        .iter()
+        .filter(|(_, letter)| !letter.is_whitespace() && !VARIATION_SELECTORS.contains(letter))
+        .map(|&(depth, _)| depth)
+        .min()
+        .unwrap_or(0);
+    let bare: Vec<char> = nested
+        .into_iter()
+        .filter(|&(depth, _)| depth == shallowest)
+        .map(|(_, letter)| letter)
+        .collect();
+    let letters: String = bare
+        .iter()
         .filter(|letter| letter.is_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .flat_map(|letter| letter.to_lowercase())
+        .collect();
+    if !letters.is_empty() {
+        return letters;
+    }
+    bare.into_iter()
+        .filter(|symbol| !symbol.is_whitespace() && !VARIATION_SELECTORS.contains(symbol))
         .collect()
 }
 

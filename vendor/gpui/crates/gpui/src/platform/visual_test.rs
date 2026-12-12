@@ -65,6 +65,10 @@ impl VisualTestPlatform {
 }
 
 impl Platform for VisualTestPlatform {
+    fn platform_info(&self) -> crate::PlatformInfo {
+        self.platform.platform_info()
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         self.background_executor.clone()
     }
@@ -212,6 +216,10 @@ impl Platform for VisualTestPlatform {
 
     fn hide_cursor_until_mouse_moves(&self) {
         self.platform.hide_cursor_until_mouse_moves();
+    }
+
+    fn show_cursor(&self) {
+        self.platform.show_cursor();
     }
 
     fn is_cursor_visible(&self) -> bool {

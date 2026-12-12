@@ -165,7 +165,8 @@ impl Render for SidebarRight {
                 div().relative().flex().flex_col().flex_1().min_h_0().child(
                     self.aside
                         .clone()
-                        .cached(StyleRefinement::default().size_full()),
+                        .cached(StyleRefinement::default().size_full())
+                        .island(),
                 ),
             )
             .into_any_element()

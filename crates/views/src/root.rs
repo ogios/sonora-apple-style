@@ -304,6 +304,10 @@ impl Root {
                 .history
                 .clone()
                 .update(cx, |history, cx| history.refresh(cx));
+            Sonora::global(cx)
+                .library
+                .clone()
+                .update(cx, |library, cx| library.refresh_if_due(cx));
             ui::refresh_primary_paste(cx);
             let settings = Sonora::global(cx).settings.clone();
             let (stillness, pace) = {
@@ -1377,7 +1381,8 @@ impl Render for Root {
         let title_bar = self
             .title_bar
             .clone()
-            .cached(StyleRefinement::default().w_full().h(bar).flex_none());
+            .cached(StyleRefinement::default().w_full().h(bar).flex_none())
+            .island();
         let lifted = theme.liquid && !show_sign_in && matches!(self.view, RootView::Workspace);
         let (inline_bar, lifted_bar) = match lifted {
             true => (None, Some(title_bar)),

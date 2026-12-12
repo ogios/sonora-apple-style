@@ -8,7 +8,7 @@ use ui::ActiveTheme as _;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent, SharedString,
+    MouseUpEvent, Pixels, Point, Render, ScrollEvent, SharedString,
 };
 use gpui::{Window, canvas, div, point, px};
 use i18n::t;
@@ -169,12 +169,7 @@ impl PlayerBar {
         }
     }
 
-    fn turn_volume(
-        &mut self,
-        event: &ScrollWheelEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn turn_volume(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height()).y;
         if delta == Pixels::ZERO {
             return;
@@ -204,7 +199,7 @@ impl PlayerBar {
             .flex_none()
             .items_center()
             .gap_1()
-            .on_scroll_wheel(cx.listener(Self::turn_volume))
+            .on_scroll(cx.listener(Self::turn_volume))
             .child(
                 Button::new("volume")
                     .ghost()

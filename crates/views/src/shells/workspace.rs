@@ -291,14 +291,6 @@ impl Workspace {
     }
 }
 
-impl IntoElement for PassivePage {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for PassivePage {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -609,7 +601,8 @@ impl Render for Workspace {
                     .child(
                         self.player_bar
                             .clone()
-                            .cached(StyleRefinement::default().w_full().h(bar_height)),
+                            .cached(StyleRefinement::default().w_full().h(bar_height))
+                            .island(),
                     )
                     .child(self.toasts.clone()),
             )

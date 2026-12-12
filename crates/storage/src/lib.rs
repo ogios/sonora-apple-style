@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use rusqlite::Connection;
 
-pub use cache::Cache;
+pub use cache::{Cache, Pooled};
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS app_state (

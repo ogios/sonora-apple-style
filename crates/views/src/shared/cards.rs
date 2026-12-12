@@ -3,7 +3,7 @@ use gpui::{App, ElementId, Entity, FontWeight, SharedString, div};
 use i18n::t;
 use music::{Album, ArtistRef, Genre, GenreItem, Playlist, ReleaseType, SavedArtist, Track};
 use router::{Destination, navigate};
-use state::{Origin, Playback};
+use state::{Ahead, Origin, Peek, Playback};
 use ui::{ActiveTheme as _, Card, InlineLinks, Pinnable, Text, Theme, fade_line};
 
 use crate::shared::cells;
@@ -14,6 +14,13 @@ const BULLET: SharedString = SharedString::new_static("·");
 /// How many of a release's credits a card lists. Anything past this is clipped by the card's
 /// own width before it can be read.
 const CARD_LINKS: usize = 3;
+
+/// Connects the pointer's dwell on a card to the shared catalog reader.
+fn ahead(page: Peek) -> impl Fn(bool, &mut App) {
+    move |hovered, cx| {
+        Ahead::global(cx).update(cx, |ahead, cx| ahead.rest(page.clone(), hovered, cx))
+    }
+}
 
 pub(crate) fn album_card(
     id: impl Into<ElementId>,
@@ -44,6 +51,7 @@ pub(crate) fn album_card(
         .play(playing, move |_, _, cx| {
             toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
         })
+        .ahead(ahead(Peek::Album(album.id.clone())))
         .press(move |_, _, cx| navigate(Destination::Album(opened.clone()), cx))
         .menu(CardMenu::opener(
             Item::Album(album.clone()),
@@ -72,6 +80,10 @@ pub(crate) fn playlist_card(
         .play(playing, move |_, _, cx| {
             toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
         })
+        .ahead(ahead(Peek::Playlist(
+            playlist.id.clone(),
+            playlist.track_count,
+        )))
         .press(move |_, _, cx| navigate(Destination::Playlist(opened.clone()), cx))
         .menu(CardMenu::opener(
             Item::Playlist(playlist.clone()),
@@ -454,6 +466,7 @@ pub(crate) fn artist_card(
         .play(playing, move |_, _, cx| {
             toggled.update(cx, |playback, cx| playback.toggle_origin(&origin, cx));
         })
+        .ahead(ahead(Peek::Artist(artist.id.clone())))
         .press(move |_, _, cx| navigate(Destination::Artist(opened.clone()), cx))
         .menu(CardMenu::opener(
             Item::Artist(artist.clone()),

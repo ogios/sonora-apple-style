@@ -44,6 +44,7 @@ pub const CARD_GROUP: &str = "card";
 
 type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 type Summon = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+type Ahead = Box<dyn Fn(bool, &mut App)>;
 type DragStart = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(IntoElement)]
@@ -70,6 +71,7 @@ pub struct Card {
     loading: bool,
     tile: Option<Pixels>,
     play: Option<Press>,
+    ahead: Option<Ahead>,
     hint: bool,
     underline: bool,
     playing: bool,
@@ -105,6 +107,7 @@ impl Card {
             loading: false,
             tile: None,
             play: None,
+            ahead: None,
             hint: false,
             underline: false,
             playing: false,
@@ -150,6 +153,12 @@ impl Card {
     ) -> Self {
         self.play = Some(Box::new(handler));
         self.playing = playing;
+        self
+    }
+
+    /// Reports pointer entry and exit so the caller can prepare the page behind the card.
+    pub fn ahead(mut self, handler: impl Fn(bool, &mut App) + 'static) -> Self {
+        self.ahead = Some(Box::new(handler));
         self
     }
 
@@ -313,6 +322,7 @@ impl RenderOnce for Card {
             loading,
             tile,
             play,
+            ahead,
             hint,
             underline,
             playing,
@@ -571,10 +581,15 @@ impl RenderOnce for Card {
         let mut card = base
             .group(CARD_GROUP)
             .when(floats, |this| this.relative())
-            .when_some(fade, |this, fade| {
+            .when(fade.is_some() || ahead.is_some(), |this| {
                 this.on_hover(move |hovered, _, cx| {
-                    fade.update(cx, |fade, _| fade.set(*hovered));
-                    cx.notify(view);
+                    if let Some(fade) = &fade {
+                        fade.update(cx, |fade, _| fade.set(*hovered));
+                        cx.notify(view);
+                    }
+                    if let Some(ahead) = &ahead {
+                        ahead(*hovered, cx);
+                    }
                 })
             })
             .flex()

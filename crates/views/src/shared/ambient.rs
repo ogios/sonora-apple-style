@@ -91,7 +91,9 @@ type Spec = (f32, f32, f32, f32, f32, f32, f32);
 /// The flowing colour field. One sits behind the whole window in fullscreen, and a preview can
 /// hold another of its own made with `Ambient::framed`.
 pub(crate) struct Ambient {
-    started: Instant,
+    drift: f32,
+    drifting: bool,
+    playing: bool,
     stepped: Instant,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     painted: Option<[Hsla; BLOBS]>,
@@ -114,13 +116,31 @@ impl Ambient {
         // motion off nothing asks for one.
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
 
+        let app = Sonora::global(cx);
+        let (playback, devices) = (app.playback.clone(), app.devices.clone());
+        cx.observe(&playback, |this, _, cx| this.follow_playback(cx))
+            .detach();
+        cx.observe(&devices, |this, _, cx| this.follow_playback(cx))
+            .detach();
+
         let now = Instant::now();
         Self {
-            started: now,
+            drift: 0.,
+            drifting: false,
+            playing: playing(cx),
             stepped: now,
             bounds: Rc::new(Cell::new(Bounds::default())),
             painted: None,
             framed: None,
+        }
+    }
+
+    /// Wake the field on resume without redrawing for every playback position update.
+    fn follow_playback(&mut self, cx: &mut Context<Self>) {
+        let playing = playing(cx);
+        if self.playing != playing {
+            self.playing = playing;
+            cx.notify();
         }
     }
 
@@ -268,19 +288,19 @@ impl Render for Ambient {
         // or the setting of its own is enough to stop it.
         let animates =
             ui::motion::animates(cx) && Sonora::global(cx).settings.read(cx).ambient_motion();
-        // The drift asks for the next frame off the display's own clock rather than a timer of
-        // its own. A timer is never in phase with the refresh, so a blob that moves a fraction
-        // of a pixel per frame lands on one vsync, skips the next and doubles the one after,
-        // which reads as a twitch however slow the motion is. Cost belongs in the field below,
-        // not in the frame rate.
-        let elapsed = match animates {
-            true => {
-                window.request_animation_frame();
-                self.started.elapsed().as_secs_f32()
+        // Hold the last position while paused. A long gap between frames means the
+        // field was hidden, so don't add that time when fullscreen opens again.
+        let drifting = animates && (self.playing || self.framed.is_some());
+        if drifting {
+            let step = self.stepped.elapsed().as_secs_f32();
+            if self.drifting && step < WASH {
+                self.drift += step;
             }
-            false => 0.,
-        };
-        let colors = self.wash(Self::colors(&self.tinted(theme)), animates);
+            window.request_animation_frame();
+        }
+        self.drifting = drifting;
+        let elapsed = if animates { self.drift } else { 0. };
+        let colors = self.wash(Self::colors(&self.tinted(theme)), drifting);
         // The field stands in for the page rather than sitting on it, so it carries the
         // window's own opacity and `Root` paints no background beneath it. One opacity thins
         // every layer at once; a quad still adds to what it covers, which is why the blobs
@@ -479,6 +499,14 @@ fn shaded(color: Hsla) -> Hsla {
         b: rgba.b * kept,
         a: rgba.a,
     })
+}
+
+/// Whether the local player or the device under remote control is playing.
+fn playing(cx: &App) -> bool {
+    let playback = Sonora::global(cx).playback.read(cx);
+    playback
+        .steered(cx)
+        .map_or_else(|| playback.wants_playing(), |remote| remote.playing)
 }
 
 /// Straight-line blend between two colours through RGB, so a wash between two

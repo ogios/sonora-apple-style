@@ -179,38 +179,7 @@ impl Lyrics {
         self.settled = false;
         self.revision = self.revision.wrapping_add(1);
 
-        // A file's own lyrics are never cached, so an edit to its tags shows on the next play.
-        if !self.reads_file(&id, cx)
-            && let Some(found) = self.recall(&id)
-            && self
-                .asked(&id, cx)
-                .iter()
-                .all(|provider| found.covers(provider))
-        {
-            let query = self.query(&track, &id, cx);
-            self.show(&found, &query, cx);
-            return;
-        }
         self.load(id, track, cx);
-    }
-
-    /// Puts what `found` holds from the enabled sources on screen as the settled answer.
-    fn show(&mut self, found: &Found, query: &LyricsQuery, cx: &mut Context<Self>) {
-        let settings = self.settings.read(cx);
-        let hits: Vec<LyricsHit> = found
-            .hits
-            .iter()
-            .filter(|hit| settings.lyrics_provider_enabled(hit.source))
-            .cloned()
-            .collect();
-        let priority = settings.lyrics_provider_priority();
-        let instrumental = music::lyrics::instrumental(query, &hits);
-        self.task = None;
-        self.settled = true;
-        self.hits = ordered(query, hits, &priority);
-        self.state = state_for(&self.hits, instrumental);
-        cx.notify();
-        self.prefetch(cx);
     }
 
     /// The answer held in memory for `id`, which becomes the most recently used.
@@ -387,17 +356,6 @@ impl Lyrics {
                 .into_iter()
                 .filter(|provider| !cached.covers(provider))
                 .collect();
-            if providers.is_empty() {
-                this.update(cx, |this, cx| {
-                    if this.finished(&id) {
-                        log::debug!("lyrics: showing the stored answer");
-                        this.show(&cached, &query, cx);
-                    }
-                })
-                .ok();
-                return;
-            }
-
             // The cached hits from enabled sources go in first, as if they had just arrived.
             let held: Vec<LyricsHit> = cached
                 .hits
@@ -405,22 +363,47 @@ impl Lyrics {
                 .filter(|hit| enabled.contains(&hit.source))
                 .cloned()
                 .collect();
+            // Ranking and reshaping can walk every word of every sheet. Keep them off
+            // the window thread, including when the whole answer came from the cache.
+            let executor = cx.background_executor().clone();
+            let rank = |hits: Vec<LyricsHit>| {
+                let query = query.clone();
+                let priority = priority.clone();
+                executor.spawn(async move {
+                    let instrumental = music::lyrics::instrumental(&query, &hits);
+                    (ordered(&query, hits, &priority), instrumental)
+                })
+            };
+            if providers.is_empty() {
+                let (ranked, instrumental) = rank(held).await;
+                this.update(cx, |this, cx| {
+                    if this.finished(&id) {
+                        this.settle(ranked, None, instrumental, cx);
+                    }
+                })
+                .ok();
+                return;
+            }
             let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
             if !held.is_empty() {
                 sender.send((None, held)).ok();
             }
             let mut pending: Vec<&'static str> =
                 providers.iter().map(|provider| provider.name()).collect();
-            let ranking = query.clone();
-            let worker = io.spawn(async move { gather(providers, query, sender).await });
+            let request = query.clone();
+            let worker = io.spawn(async move { gather(providers, request, sender).await });
             let mut hits = Vec::new();
             let mut displayed: Option<LyricsHit> = None;
             let mut shown: Option<u8> = None;
 
+            let mut ranked = Vec::new();
+            let mut instrumental = false;
             while let Some((from, mut found)) = incoming.recv().await {
                 pending.retain(|name| Some(*name) != from);
-                hits.append(&mut found);
-                let ranked = ordered(&ranking, hits.clone(), &priority);
+                if !found.is_empty() {
+                    hits.append(&mut found);
+                    (ranked, instrumental) = rank(hits.clone()).await;
+                }
                 let Some(best) = ranked.first().cloned() else {
                     continue;
                 };
@@ -438,7 +421,7 @@ impl Lyrics {
                     if this.following.as_deref() != Some(id.as_str()) {
                         return;
                     }
-                    this.paint(ranked, anchor.as_ref(), waiting, cx);
+                    this.paint(&ranked, anchor.as_ref(), waiting, cx);
                 })
                 .ok();
             }
@@ -452,8 +435,6 @@ impl Lyrics {
                         crate::Network::reached(cx);
                         this.keep(id, cached, &hits, answered, cx);
                         if current {
-                            let instrumental = music::lyrics::instrumental(&ranking, &hits);
-                            let ranked = ordered(&ranking, hits, &priority);
                             this.settle(ranked, displayed.as_ref(), instrumental, cx);
                         }
                     }
@@ -480,7 +461,7 @@ impl Lyrics {
     /// while something better could still arrive.
     fn paint(
         &mut self,
-        ranked: Vec<LyricsHit>,
+        ranked: &[LyricsHit],
         displayed: Option<&LyricsHit>,
         waiting: bool,
         cx: &mut Context<Self>,
@@ -489,7 +470,7 @@ impl Lyrics {
             return;
         }
         let kind = self
-            .prospect(&ranked, displayed)
+            .prospect(ranked, displayed)
             .map(|hit| depth(&hit.lyrics));
         let worded = kind == Some(WORDED);
         if !worded && (!self.hits.is_empty() || kind != Some(TIMED)) {
@@ -507,7 +488,7 @@ impl Lyrics {
                 log::debug!("lyrics: showing the first timed answer while the rest arrive")
             }
         }
-        self.apply(ranked, displayed, cx);
+        self.apply(ranked.to_vec(), displayed, cx);
     }
 
     fn apply(

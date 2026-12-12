@@ -113,8 +113,18 @@ pub enum Report {
 
 #[async_trait]
 pub trait MusicApi: Send + Sync {
+    /// Whether album, artist and small playlist pages are cheap enough to fetch on hover.
+    fn reads_ahead(&self) -> bool {
+        false
+    }
+
     fn alive(&self) -> bool {
         true
+    }
+
+    /// How often to refresh the signed-in account's library for changes from other devices.
+    fn library_refresh_interval(&self) -> Option<Duration> {
+        None
     }
 
     /// The provider's device network, for a provider that has one. Spotify Connect is the

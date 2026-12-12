@@ -142,6 +142,7 @@ enum Slot {
     WindowRounding,
     Motion,
     Pace,
+    FrameCap,
     Saver,
     AdaptiveMenu,
     Version,
@@ -738,6 +739,7 @@ impl SettingsView {
             Slot::Typeface => (t!("settings-typeface"), t!("settings-typeface-detail")),
             Slot::Motion => (t!("settings-motion"), t!("settings-motion-detail")),
             Slot::Pace => (t!("settings-pace"), t!("settings-pace-detail")),
+            Slot::FrameCap => (t!("settings-frame-cap"), t!("settings-saver-detail")),
             Slot::Saver => (t!("settings-saver"), t!("settings-saver-detail")),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Slot::ServerSideDecorations => (
@@ -932,7 +934,8 @@ impl SettingsView {
             Slot::Typeface => self.typeface_row(cx),
             Slot::Motion => self.motion_row(cx),
             Slot::Pace => self.pace_row(cx),
-            Slot::Saver => self.saver_row(cx),
+            Slot::FrameCap => self.saver_row(true, cx),
+            Slot::Saver => self.saver_row(false, cx),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Slot::ServerSideDecorations => self.server_side_decorations_row(cx),
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -1342,7 +1345,7 @@ impl Render for SettingsView {
         )
         .track_focus(&self.focus)
         // the user taking the page in hand lets go of whatever it was holding in view
-        .on_scroll_wheel(cx.listener(|this, _, _, _| this.reveal = None))
+        .on_scroll(cx.listener(|this, _, _, _| this.reveal = None))
         .capture_any_mouse_down(cx.listener(|this, _, _, _| this.reveal = None))
         // an action stops where it is handled unless told to go on, so an escape with nothing
         // to close here goes on to the workspace

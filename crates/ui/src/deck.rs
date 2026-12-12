@@ -97,14 +97,6 @@ impl Styled for Deck {
     }
 }
 
-impl IntoElement for Deck {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Deck {
     type RequestLayoutState = ();
     type PrepaintState = Vec<AnyElement>;
