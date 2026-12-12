@@ -1645,7 +1645,15 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
+    // A pyramid backdrop keeps level one. Finish its last upsample only under
+    // the glass, using the same taps and rounded-up extent as fs_pyramid_up.
+    let size = vec2<f32>(textureDimensions(t_sprite));
+    var sampled: vec4<f32>;
+    if (any(size != globals.viewport_size)) {
+        sampled = pyramid_taps(position * 0.5, vec2<f32>(0.5), vec4<f32>(0.0, 0.0, size));
+    } else {
+        sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
+    }
     return backdrop_shade(backdrop, position, sampled);
 }
 
@@ -1692,6 +1700,8 @@ struct Blur {
     radius: f32,
     level: u32,
     reach: vec4<f32>,
+    source_origin: vec2<f32>,
+    target_origin: vec2<f32>,
 }
 
 struct BlurVarying {
@@ -1749,7 +1759,10 @@ fn blur_along(at: f32, start: f32, end: f32) -> f32 {
 @fragment
 fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
     let blur = load_blur(0u);
-    return gaussian_pass(input.uv, blur.direction, blur.radius, blur_extent(blur));
+    let point = input.position.xy + blur.target_origin - blur.source_origin;
+    let uv = point / vec2<f32>(textureDimensions(t_sprite));
+    let extent = blur_extent(blur) - blur.source_origin.xyxy;
+    return gaussian_pass(uv, blur.direction, blur.radius, extent);
 }
 
 // One gaussian pass along `direction` at `uv`, with `radius` as its standard deviation. Every

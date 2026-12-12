@@ -37,6 +37,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Scrolling, lyrics and the fullscreen player use much less CPU.
+- Idle audio players use less memory.
+- Frosted panels use less video memory on Vulkan.
+- Large windows use less video memory on Wayland.
+- Release unused high-resolution covers after browsing.
+- Open audio outputs only when their playback engine needs them.
+- Release graphics resources while playing from the Linux tray.
+- Use less video memory for blurred lyrics.
 - The tag editor and other forms are more compact.
 - Settings previews show the song playing, or the last one you played.
 - Compact sidebar covers open their page, and album and playlist menus offer Play.
