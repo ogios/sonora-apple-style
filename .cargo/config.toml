@@ -1,3 +1,5 @@
 [alias]
+# Local Linux builds with glibc 2.36 or newer. Keep distribution builds portable.
+release-relr = "rustc --locked --release -p sonora --bin sonora -- -C link-arg=-Wl,-z,pack-relative-relocs"
 prof = "run --release --package sonora --features profiler"
 prober = "run --package probe --example lyrics-prober --"
