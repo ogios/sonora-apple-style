@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Stream NetEase Cloud Music songs, playlists and podcast episodes.
 - Browse created and saved playlists separately.
+- Float sidebars and playback controls with Liquid Glass.
+- Set separate frame limits for active and inactive windows.
 
 - Settings → Appearance has a Background image. Pick a picture or an animated GIF and it shows behind the whole app, and Opacity sets how much of it shows.
 - Show or hide the sidebar with Cmd+B, or Ctrl+B on Linux and Windows.

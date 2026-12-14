@@ -372,14 +372,8 @@ impl Root {
         let user = cx.new(|cx| UserView::new(user_profile.clone(), playback.clone(), cx));
 
         let start = navigation.read(cx).current();
-        let workspace = cx.new(|cx| {
-            Workspace::new(
-                playback.clone(),
-                queue.clone(),
-                library_view.clone().into(),
-                cx,
-            )
-        });
+        let workspace =
+            cx.new(|cx| Workspace::new(playback.clone(), queue.clone(), library_view.clone(), cx));
         let fullscreen = cx.new(|cx| FullscreenView::new(playback.clone(), queue.clone(), cx));
         let ambient = cx.new(Ambient::new);
 
@@ -1070,11 +1064,13 @@ impl Root {
     /// is turned on or off, since Persian swaps the bundled interface font.
     fn font(&mut self, cx: &App) -> Font {
         let chosen = Sonora::global(cx).settings.read(cx).font();
-        let persian = i18n::language() == i18n::Language::Persian;
-        let key = match persian {
-            true => format!("{chosen}:fa"),
-            false => chosen.to_owned(),
+        let language = i18n::language();
+        let persian = language == i18n::Language::Persian;
+        let chosen = match chosen == SYSTEM_FONT && ui::liquid(cx) && !persian {
+            true => "Pretendard Std",
+            false => chosen,
         };
+        let key = format!("{chosen}:{}", language.id());
         match &self.font {
             Some((name, font)) if *name == key => font.clone(),
             _ => {
@@ -1359,7 +1355,10 @@ pub(crate) const HANGUL_FONT: &str = "Sonora Hangul";
 /// back from Inter keeps Inter's line metrics and sits too low in buttons.
 const VAZIRMATN: &str = "Vazirmatn";
 
-const SCRIPTS: [&str; 20] = [
+const SCRIPTS: [&str; 23] = [
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Source Han Sans JP",
     HANGUL_FONT,
     "Source Han Sans",
     "Noto Sans CJK JP",
@@ -1385,29 +1384,33 @@ const SCRIPTS: [&str; 20] = [
 fn ui_font(chosen: &str, persian: bool) -> Font {
     match chosen == SYSTEM_FONT {
         true => Font {
-            fallbacks: Some(scripts(false).clone()),
+            fallbacks: Some(scripts(false)),
             ..font(match persian {
                 true => VAZIRMATN,
                 false => UI_FONT,
             })
         },
         false => Font {
-            fallbacks: Some(scripts(true).clone()),
+            fallbacks: Some(scripts(true)),
             ..font(SharedString::from(chosen.to_owned()))
         },
     }
 }
 
-fn scripts(custom: bool) -> &'static FontFallbacks {
-    static BUNDLED: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
-    static CHOSEN: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
-    let named = || SCRIPTS.iter().map(|name| (*name).to_owned());
-    match custom {
-        true => CHOSEN.get_or_init(|| {
-            FontFallbacks::from_fonts(std::iter::once(UI_FONT.to_owned()).chain(named()).collect())
-        }),
-        false => BUNDLED.get_or_init(|| FontFallbacks::from_fonts(named().collect())),
+fn scripts(custom: bool) -> FontFallbacks {
+    let mut fonts = SCRIPTS;
+    if i18n::language() == i18n::Language::Japanese {
+        fonts.swap(0, 5);
+        fonts.swap(1, 2);
     }
+    FontFallbacks::from_fonts(
+        custom
+            .then_some(UI_FONT)
+            .into_iter()
+            .chain(fonts)
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// Tells the wake lock whether the window has focus, which the display lock needs.

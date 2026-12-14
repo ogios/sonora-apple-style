@@ -15,10 +15,10 @@ use gpui::{
 };
 use gpui::{Window, div, px};
 use music::{ItemId, Shape, Track};
-use router::{Destination, Navigation, NavigationEvent, navigate};
+use router::{Destination, Navigation, NavigationEvent, navigate, open_settings};
 use state::{
-    Addition, AppSettings, Leaving, Library, Origin, PinSort, Pins, Playback, Shelf, Slot, Sonora,
-    Variant,
+    Addition, AppSettings, Item, Leaving, Library, Origin, PinSort, Pins, Playback, Shelf, Slot,
+    Sonora, Variant,
 };
 
 use crate::chrome::panels;
@@ -65,6 +65,9 @@ pub(crate) struct SidebarLeft {
     cramped: bool,
     forced: Option<bool>,
     resize: super::SidebarResize,
+    library_view: Entity<crate::screens::library::LibraryView>,
+    expanded: Option<Shelf>,
+    library_fold: ui::Unfold,
     pinned_open: bool,
     dropping: bool,
     drop_gap: Option<usize>,
@@ -80,7 +83,10 @@ pub(crate) struct SidebarLeft {
 }
 
 impl SidebarLeft {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        library_view: Entity<crate::screens::library::LibraryView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = Sonora::global(cx).settings.clone();
         let playback = Sonora::global(cx).playback.clone();
         let pins = Sonora::global(cx).pins.clone();
@@ -135,6 +141,16 @@ impl SidebarLeft {
             forced: None,
             cramped: false,
             resize: Default::default(),
+            library_view,
+            expanded: Some(
+                match library.read(cx).stocked(Shelf::Local)
+                    && !library.read(cx).stocked(Shelf::Streaming)
+                {
+                    true => Shelf::Local,
+                    false => Shelf::Streaming,
+                },
+            ),
+            library_fold: ui::Unfold::default(),
             pinned_open,
             dropping: false,
             drop_gap: None,
@@ -330,16 +346,134 @@ impl SidebarLeft {
             rows.push(self.gap(cx));
             return rows;
         }
+        let liquid = ui::liquid(cx) && !folded;
+        let history_below = liquid
+            && self.settings.read(cx).panels().slot(Slot::Sidebar)
+                == state::Panels::default().slot(Slot::Sidebar);
         let draw = |slot: Slot, cx: &App| {
             let drawn = panels::items(slot, cx)
                 .into_iter()
+                .filter(|item| !liquid || *item != Item::Search)
+                .filter(|item| !history_below || *item != Item::History)
                 .map(|item| (item, panels::control(item, slot, variant, window, cx)))
                 .collect();
             panels::lay_out(slot, drawn, cx)
         };
         let top = draw(Slot::Sidebar, cx);
-        let library = draw(Slot::Library, cx);
-        let (some_top, some_library) = (!top.is_empty(), !library.is_empty());
+        let grouped = liquid
+            && (self.library.read(cx).stocked(Shelf::Local)
+                || self.library.read(cx).stocked(Shelf::Streaming)
+                || Sonora::global(cx).session.read(cx).authenticated());
+        let library = match grouped {
+            true => Vec::new(),
+            false => draw(Slot::Library, cx),
+        };
+        let some_top = !top.is_empty();
+        let some_library = !library.is_empty()
+            || (grouped
+                && panels::items(Slot::Library, cx)
+                    .iter()
+                    .any(|item| *item != Item::Search && panels::present(*item, window, cx)));
+        if liquid {
+            if [Slot::Sidebar, Slot::Library]
+                .iter()
+                .any(|slot| panels::items(*slot, cx).contains(&Item::Search))
+            {
+                rows.push(self.search_field(cx));
+            }
+            rows.extend(top);
+            if some_library {
+                let open = self.settings.read(cx).sidebar_library_open();
+                let label = i18n::lookup("sidebar-library", None);
+                rows.push(
+                    div()
+                        .id("sidebar-library-section")
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .aria_expanded(open)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .min_h(cx.theme().metrics.control_small)
+                        .px(ROW_INSET)
+                        .mt(cx.theme().metrics.pad)
+                        .text_color(cx.theme().muted_foreground)
+                        .cursor_pointer()
+                        .child(Label::new(label).eyebrow())
+                        .child(
+                            svg()
+                                .path(icons::path(chevron(open)))
+                                .size(cx.theme().text(Text::Small)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.update(cx, |settings, cx| {
+                                settings.set_sidebar_library_open(!open, cx)
+                            });
+                        }))
+                        .into_any_element(),
+                );
+                let mut body = div().flex().flex_col();
+                let has_local = self.library.read(cx).stocked(Shelf::Local);
+                let has_stream = self.library.read(cx).stocked(Shelf::Streaming)
+                    || Sonora::global(cx).session.read(cx).authenticated();
+                if grouped {
+                    for shelf in [Shelf::Streaming, Shelf::Local] {
+                        if (shelf == Shelf::Local && has_local)
+                            || (shelf == Shelf::Streaming && has_stream)
+                        {
+                            body = body.child(self.shelf_group(shelf, has_local && has_stream, cx));
+                        }
+                    }
+                    let extra = panels::items(Slot::Library, cx)
+                        .into_iter()
+                        .filter(|item| {
+                            !matches!(
+                                item,
+                                Item::Songs
+                                    | Item::Artists
+                                    | Item::Albums
+                                    | Item::Playlists
+                                    | Item::Search
+                            )
+                        })
+                        .map(|item| {
+                            (
+                                item,
+                                panels::control(item, Slot::Library, variant, window, cx),
+                            )
+                        })
+                        .collect();
+                    body = body.children(panels::lay_out(Slot::Library, extra, cx));
+                } else {
+                    body = body.children(library);
+                }
+                rows.push(
+                    self.library_fold
+                        .wrap(body, !open, window, cx)
+                        .into_any_element(),
+                );
+            }
+            if history_below {
+                rows.extend(panels::control(
+                    Item::History,
+                    Slot::Sidebar,
+                    variant,
+                    window,
+                    cx,
+                ));
+            }
+            if !Slot::ALL
+                .iter()
+                .any(|slot| panels::items(*slot, cx).contains(&Item::Settings))
+                && let Some(settings) =
+                    panels::control(Item::Settings, Slot::Sidebar, variant, window, cx)
+            {
+                rows.push(settings);
+            }
+            rows.push(self.gap(cx));
+            return rows;
+        }
         rows.extend(top);
         match folded {
             true if some_top && some_library => rows.push(self.divider(cx)),
@@ -352,6 +486,216 @@ impl SidebarLeft {
             rows.push(self.gap(cx));
         }
         rows
+    }
+
+    /// The original nested shelf links follow the listener's configured library order.
+    fn shelf_group(&self, shelf: Shelf, mixed: bool, cx: &Context<Self>) -> AnyElement {
+        use router::LibraryTab;
+        let (id, label, icon) = match shelf {
+            Shelf::Local => ("sidebar-local", "nav-local", "icons/file-music.svg"),
+            Shelf::Streaming => ("sidebar-streaming", "nav-library", "icons/library-big.svg"),
+        };
+        let theme = *cx.theme();
+        let open = self.expanded.is_some_and(|shown| !mixed || shown == shelf);
+        let current = self.trail.read(cx).current();
+        let selected = !mixed
+            || self
+                .library_view
+                .read(cx)
+                .selected_shelf(cx)
+                .is_none_or(|active| active == shelf);
+        let tabs = panels::items(Slot::Library, cx)
+            .into_iter()
+            .filter_map(|item| {
+                let tab = match item {
+                    Item::Songs => LibraryTab::Songs,
+                    Item::Albums => LibraryTab::Albums,
+                    Item::Artists => LibraryTab::Artists,
+                    Item::Playlists => LibraryTab::Playlists,
+                    _ => return None,
+                };
+                let active = current == Destination::Library(tab) && open && selected;
+                let row = ui::Button::new(SharedString::from(format!("{id}-{}", item.id())))
+                    .ghost()
+                    .label(i18n::lookup(panels::label(item), None))
+                    .justify_start()
+                    .w_full()
+                    .rounded_full()
+                    .h(theme.metrics.field)
+                    .aria_selected(active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if mixed {
+                            this.library_view
+                                .update(cx, |view, cx| view.select_shelf(tab, shelf, cx));
+                        }
+                        navigate(Destination::Library(tab), cx);
+                    }));
+                Some(
+                    div()
+                        .relative()
+                        .when(active, |this| {
+                            this.child(
+                                div().absolute().inset_0().child(
+                                    ui::Flight::new(
+                                        "sidebar-selection",
+                                        ui::liquid_pill(div().size_full(), cx),
+                                    )
+                                    .seen_as("sidebar-selection")
+                                    .lands_from("sidebar-selection")
+                                    .unscaled()
+                                    .follows(false),
+                                ),
+                            )
+                        })
+                        .child(row),
+                )
+            });
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .child(
+                ui::Button::new(id)
+                    .ghost()
+                    .icon(icon)
+                    .glyph(theme.text(Text::Body) * 1.35)
+                    .label(i18n::lookup(label, None))
+                    .justify_start()
+                    .w_full()
+                    .h(theme.metrics.field)
+                    .rounded_full()
+                    .aria_expanded(open)
+                    .trailing(chevron(open))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded = (!open).then_some(shelf);
+                        cx.notify();
+                    })),
+            )
+            .when(open, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .pl(theme.metrics.pad * 3.)
+                        .children(tabs),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Opens the search page, where the query field takes focus.
+    fn search_field(&self, cx: &App) -> AnyElement {
+        let theme = *cx.theme();
+        let label = i18n::lookup("nav-search", None);
+        div()
+            .id("sidebar-search")
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme.metrics.pad * 1.25)
+            .min_h(theme.metrics.field)
+            .mb(theme.metrics.pad)
+            .px(ROW_INSET)
+            .rounded(theme.radius * 1.4)
+            .bg(theme.foreground.opacity(0.06))
+            .border_1()
+            .border_color(theme.foreground.opacity(0.08))
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.foreground.opacity(0.1)))
+            .child(
+                svg()
+                    .path(icons::path("icons/search.svg"))
+                    .size(theme.text(Text::Body) * 1.35)
+                    .text_color(theme.muted_foreground),
+            )
+            .child(label)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(input::OpenSearch), cx))
+            .into_any_element()
+    }
+
+    /// The account stays below the scroller even when the library grows.
+    fn account(&self, cx: &App) -> AnyElement {
+        let session = Sonora::global(cx).session.read(cx);
+        let provider = session.provider_name().unwrap_or_default();
+        let settings = i18n::lookup("nav-settings", None);
+        let (name, detail, avatar) = match session.state() {
+            state::SessionState::SignedIn(profile)
+                if !profile.display_name.trim().is_empty() && profile.display_name != provider =>
+            {
+                (
+                    SharedString::from(profile.display_name.clone()),
+                    SharedString::new_static(provider),
+                    profile.avatar.clone(),
+                )
+            }
+            _ => (
+                match session.local_only() {
+                    true => i18n::lookup("nav-local", None),
+                    false => SharedString::new_static(provider),
+                },
+                settings.clone(),
+                None,
+            ),
+        };
+        let theme = *cx.theme();
+        let pad = theme.metrics.pad;
+        let disc = theme.metrics.field * 0.9;
+        let initial = name.chars().next().map(String::from).unwrap_or_default();
+        div()
+            .flex_none()
+            .p(pad * 1.5)
+            .pt(pad)
+            .child(
+                div()
+                    .id("sidebar-account")
+                    .role(Role::Button)
+                    .aria_label(settings)
+                    .flex()
+                    .items_center()
+                    .gap(pad * 1.25)
+                    .min_w_0()
+                    .p(pad * 1.25)
+                    .rounded(ui::liquid_radius(cx))
+                    .corner_smoothing(0.6)
+                    .bg(theme.foreground.opacity(0.06))
+                    .border_1()
+                    .border_color(theme.foreground.opacity(0.08))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.foreground.opacity(0.12)))
+                    .child(match avatar {
+                        Some(url) => ui::Avatar::new(Some(url)).size(disc).into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(disc)
+                            .rounded_full()
+                            .bg(theme.foreground)
+                            .text_color(theme.background)
+                            .child(initial)
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme.text(Text::Small))
+                                    .text_color(theme.muted_foreground)
+                                    .child(detail),
+                            ),
+                    )
+                    .on_click(|_, _, cx| open_settings(cx)),
+            )
+            .into_any_element()
     }
 
     /// A heading over a group of entries, set like a settings group's heading. It starts where
@@ -921,8 +1265,11 @@ impl Render for SidebarLeft {
                 !self.is_open() && self.resize.shown == Pixels::ZERO,
                 |this| this.hidden(),
             )
-            .bg(sidebar_bg)
-            .rounded_bl(foot)
+            .when_else(
+                ui::liquid(cx) && !overlaid,
+                |this| this.bg(gpui::transparent_black()),
+                |this| this.bg(sidebar_bg).rounded_bl(foot),
+            )
             // Beside the page the sheet's own edge parts them. An overlaid sidebar floats over
             // the page and keeps its own.
             .border_color(match overlaid {
@@ -965,7 +1312,9 @@ impl Render for SidebarLeft {
                                     .role(Role::Navigation)
                                     .flex()
                                     .flex_col()
-                                    .gap(panels::spacing(window))
+                                    .when(!ui::liquid(cx) || rail || self.arranging, |this| {
+                                        this.gap(panels::spacing(window))
+                                    })
                                     .w_full()
                                     // The first row keeps a little clear of the title bar.
                                     .pt(theme.metrics.pad)
@@ -983,6 +1332,10 @@ impl Render for SidebarLeft {
                             ),
                     )
                     .children(perch.map(|perch| super::Chrome::sidebar_perch(perch, cx))),
+            )
+            .when(
+                ui::liquid(cx) && !rail && self.occupied_width() > Pixels::ZERO,
+                |this| this.child(self.account(cx)),
             )
             .children(self.menu(cx));
 

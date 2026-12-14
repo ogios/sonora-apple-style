@@ -346,6 +346,7 @@ impl PlayerBar {
         }
         let drawn = panels::items(Slot::Player, cx)
             .into_iter()
+            .filter(|item| Self::show_tool(*item, window, cx))
             .map(|item| {
                 let element = match item {
                     Item::Sessions => panels::present(item, window, cx)
@@ -532,12 +533,27 @@ impl PlayerBar {
         !Chrome::window_room(window).fits(Self::one_row(layout))
     }
 
-    /// Whether the bar draws the slim seek line, which opens under the pointer with its clocks
-    /// over it: in the island whatever its layout, and in the minimal row along the window's
-    /// foot.
+    /// The full-width glass player keeps its transport and track on opposite sides of the seek line.
+    fn liquid_classic(window: &Window, cx: &App) -> bool {
+        ui::liquid(cx)
+            && Self::layout(cx) == PlayerBarLayout::Classic
+            && Chrome::room(window, cx).fits(Room::Wide)
+            && window.viewport_size().width >= window.viewport_size().height
+    }
+
+    /// When the sheet narrows, the track capsule gets its own row under the controls.
+    fn liquid_stack(window: &Window, cx: &App) -> bool {
+        ui::liquid(cx)
+            && Self::layout(cx) == PlayerBarLayout::Classic
+            && !Self::liquid_classic(window, cx)
+    }
+
+    /// A slim line opens to reveal its clocks on hover.
     fn slim(window: &Window, cx: &App) -> bool {
         let layout = Self::layout(cx);
-        Self::floating(window, cx)
+        (Self::floating(window, cx)
+            && !Self::liquid_classic(window, cx)
+            && !Self::liquid_stack(window, cx))
             || (layout == PlayerBarLayout::Minimal && !Self::stacked(window, layout))
     }
 
@@ -569,7 +585,10 @@ impl PlayerBar {
     /// The clear space the island keeps around its pill, above and below as on the sheet's
     /// sides.
     pub(crate) fn clear(cx: &App) -> Pixels {
-        cx.theme().metrics.pad * ISLAND_CLEAR
+        match ui::liquid(cx) {
+            true => ui::liquid_gap(cx),
+            false => cx.theme().metrics.pad * ISLAND_CLEAR,
+        }
     }
 
     /// The narrowest the island's pill draws around `layout`. The minimal row counts every
@@ -657,11 +676,15 @@ impl PlayerBar {
     pub(crate) fn floating(window: &Window, cx: &App) -> bool {
         let settings = Sonora::global(cx).settings.read(cx);
         let layout = settings.player_bar_layout();
-        let wanted = match settings.player_bar_island() {
-            PlayerBarIsland::Off => false,
-            PlayerBarIsland::Wide => Chrome::window_room(window).fits(Room::Grand),
-            PlayerBarIsland::Fits => true,
-        };
+        if Self::liquid_stack(window, cx) {
+            return true;
+        }
+        let wanted = ui::liquid(cx)
+            || match settings.player_bar_island() {
+                PlayerBarIsland::Off => false,
+                PlayerBarIsland::Wide => Chrome::window_room(window).fits(Room::Grand),
+                PlayerBarIsland::Fits => true,
+            };
         let room = window.viewport_size().width - Self::clear(cx) * 2.;
         wanted && !Self::stacked(window, layout) && room >= Self::island_least(layout, window, cx)
     }
@@ -699,6 +722,16 @@ impl PlayerBar {
     /// height otherwise.
     pub(crate) fn height(window: &Window, cx: &gpui::App) -> Pixels {
         match Self::floating(window, cx) {
+            true if Self::liquid_stack(window, cx) => ui::snapped(
+                cx.theme().metrics.player_bar
+                    + cx.theme().metrics.pad * 11.5
+                    + cx.theme().metrics.thumb,
+                window,
+            ),
+            true if Self::liquid_classic(window, cx) => ui::snapped(
+                cx.theme().metrics.player_bar + cx.theme().metrics.pad * 14.5,
+                window,
+            ),
             true => ui::snapped(Self::slim_height(cx) + Self::clear(cx) * 2., window),
             false => Self::strip_height(window, cx),
         }
@@ -710,7 +743,11 @@ impl PlayerBar {
     pub(crate) fn top(window: &Window, cx: &gpui::App) -> Pixels {
         match Self::floating(window, cx) {
             true => {
-                let pill = ui::snapped(Self::slim_height(cx), window);
+                let pill = match Self::liquid_classic(window, cx) || Self::liquid_stack(window, cx)
+                {
+                    true => Self::height(window, cx) - Self::clear(cx) * 2.,
+                    false => ui::snapped(Self::slim_height(cx), window),
+                };
                 (Self::height(window, cx) + pill) / 2.
             }
             false => Self::strip_height(window, cx),
@@ -729,6 +766,16 @@ impl PlayerBar {
         ui::snapped(height, window)
     }
 
+    /// The glass sidebar carries its own queue and lyrics switch.
+    fn show_tool(item: Item, window: &Window, cx: &App) -> bool {
+        if !ui::liquid(cx) || !super::SidebarRight::available(window) {
+            return true;
+        }
+        let tab = Sonora::global(cx).settings.read(cx).sidebar_right_tab();
+        !matches!(tab, state::SideTab::Queue | state::SideTab::Lyrics)
+            || !matches!(item, Item::Queue | Item::Lyrics)
+    }
+
     /// How many icon buttons stand before the volume: the items of the bar's slot that have
     /// something to show, or room for its tiles and two at least while the bars are arranged.
     fn tool_count(window: &Window, cx: &App) -> usize {
@@ -736,7 +783,9 @@ impl PlayerBar {
             true => panels::shown(Slot::Player, cx).max(2),
             false => panels::items(Slot::Player, cx)
                 .into_iter()
-                .filter(|item| panels::present(*item, window, cx))
+                .filter(|item| {
+                    Self::show_tool(*item, window, cx) && panels::present(*item, window, cx)
+                })
                 .count(),
         }
     }
@@ -802,6 +851,9 @@ impl PlayerBar {
     /// the window's foot.
     fn cover(window: &Window, cx: &App) -> Pixels {
         match Self::floating(window, cx) {
+            true if ui::liquid(cx) => {
+                ui::snapped(cx.theme().metrics.thumb + cx.theme().metrics.pad, window)
+            }
             true => ui::snapped(cx.theme().metrics.thumb, window),
             false => Self::cover_side(window, cx),
         }
@@ -846,6 +898,10 @@ impl PlayerBar {
             let _ = window;
             None
         };
+        if ui::liquid(cx) {
+            return ui::liquid_glass(base.rounded(ui::liquid_radius(cx)), cx)
+                .text_color(theme.popover_foreground);
+        }
         base.when_some(radius.filter(|_| !island), |this, radius| {
             this.rounded_b(radius)
         })
@@ -1110,10 +1166,17 @@ impl Render for PlayerBar {
         let clear = Self::clear(cx);
         let (base, row) = match floating {
             true => {
-                let pill = ui::snapped(Self::slim_height(cx), window);
-                let pad = ui::snapped(Self::island_pad(pill, cx), window);
+                let pill = match Self::liquid_classic(window, cx) || Self::liquid_stack(window, cx)
+                {
+                    true => Self::height(window, cx) - Self::clear(cx) * 2.,
+                    false => ui::snapped(Self::slim_height(cx), window),
+                };
+                let pad = match ui::liquid(cx) {
+                    true => theme.metrics.pad * 3.,
+                    false => ui::snapped(Self::island_pad(pill, cx), window),
+                };
                 // Every layout but the minimal row starts the pill with the cover.
-                let lead = match layout == PlayerBarLayout::Minimal {
+                let lead = match layout == PlayerBarLayout::Minimal || ui::liquid(cx) {
                     true => pad,
                     false => ui::snapped(Self::island_lead(pill, cx), window),
                 };
@@ -1134,6 +1197,83 @@ impl Render for PlayerBar {
         });
 
         let content = match (stacked, layout) {
+            _ if Self::liquid_stack(window, cx) => {
+                let pad = theme.metrics.pad;
+                base.flex_col()
+                    .justify_center()
+                    .gap(pad)
+                    .child(div().w_full().child(seek))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(Transport::new(&self.playback))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(buttons)
+                                    .child(self.sound(Volume::Rising, cx))
+                                    .child(self.fullscreen_button(cx)),
+                            ),
+                    )
+                    .child(
+                        div().w_full().flex().child(
+                            self.now_playing(true, window, cx)
+                                .rounded(ui::liquid_radius(cx))
+                                .bg(theme.secondary)
+                                .p(pad),
+                        ),
+                    )
+            }
+            (false, PlayerBarLayout::Classic) if Self::liquid_classic(window, cx) => {
+                let pad = theme.metrics.pad;
+                let sound = Self::volume_in(row, window, cx);
+                base.flex_col()
+                    .pt(pad * 3.)
+                    .pb(pad)
+                    .gap(pad)
+                    .child(div().flex_none().w_full().child(seek))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_center()
+                            .gap(pad)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .child(Transport::new(&self.playback).big(true)),
+                            )
+                            .child(
+                                self.now_playing(true, window, cx)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .rounded(ui::liquid_radius(cx))
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .p(pad),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(pad)
+                                    .child(buttons)
+                                    .child(self.sound(sound, cx))
+                                    .child(self.fullscreen_button(cx)),
+                            ),
+                    )
+            }
+
             (false, PlayerBarLayout::Centered) => base
                 .items_center()
                 // The island's pill is only as tall as the slim line lets it be, with no room

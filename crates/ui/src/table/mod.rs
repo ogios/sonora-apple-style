@@ -2155,19 +2155,25 @@ impl<S: TableSource> TableState<S> {
             .w_full()
             .h(head)
             .when_else(
-                blurring(cx),
+                blurring(cx) && !theme.liquid,
                 // The menu material is nearly opaque, so a see-through window takes the
                 // player bar's surface instead and the head stays as clear as the page.
                 |this| match theme.transparent {
                     true => this.bar_surface(cx),
                     false => this.popover_surface(cx),
                 },
-                |this| this.bg(theme.table_head),
+                |this| {
+                    this.bg(match theme.liquid {
+                        true => theme.background,
+                        false => theme.table_head,
+                    })
+                },
             )
             .rounded_tl(top.top_left)
             .rounded_tr(top.top_right)
-            .border_b_1()
-            .border_color(theme.table_row_border)
+            .when(!theme.liquid, |this| {
+                this.border_b_1().border_color(theme.table_row_border)
+            })
             .text_color(theme.table_head_foreground)
             .on_mouse_down(
                 MouseButton::Right,
@@ -2590,12 +2596,13 @@ impl<S: TableSource> TableState<S> {
     /// border to the border, and a clip that narrow keeps the row from replaying moved where the
     /// table's clip cuts it.
     fn lay_ground(ground: Div, look: &RowLook, theme: &Theme, inside: bool) -> Div {
-        let strip = inside && look.ruled && !look.playing && !look.selected;
+        let ruled = look.ruled && !theme.liquid;
+        let strip = inside && ruled && !look.playing && !look.selected;
         ground
             .when(look.tail, |this| {
                 this.rounded_bl(look.corners.0).rounded_br(look.corners.1)
             })
-            .when(look.ruled && !strip, |this| {
+            .when(ruled && !strip, |this| {
                 this.border_b_1().border_color(theme.table_row_border)
             })
             .when(strip, |this| {

@@ -205,6 +205,12 @@ impl Render for Toolbar {
             .filter_map(|tool| {
                 self.slots
                     .slot(tool.key, tool.shown, tool.element, window, cx)
+                    .map(|tool| match ui::liquid(cx) {
+                        true => ui::liquid_control(div().flex().rounded_full(), cx)
+                            .child(tool)
+                            .into_any_element(),
+                        false => tool.into_any_element(),
+                    })
             })
             .collect::<Vec<_>>();
         let field = self.apply.is_some().then(|| {
@@ -271,6 +277,9 @@ impl Render for Toolbar {
                         })
                         .small()
                         .ghost()
+                        .when(ui::liquid(cx), |button| {
+                            ui::liquid_control(button.rounded_full(), cx)
+                        })
                         .aria_expanded(self.open)
                         .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
                 )

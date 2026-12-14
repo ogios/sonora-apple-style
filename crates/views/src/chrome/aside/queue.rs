@@ -738,7 +738,23 @@ impl QueuePanel {
             .aria_size_of_set(total)
             .relative()
             .min_w_0()
-            .child(card)
+            .when(ui::liquid(cx), |this| {
+                this.flex()
+                    .w_full()
+                    .pl(theme.metrics.pad)
+                    .items_center()
+                    .gap(theme.metrics.pad)
+                    .rounded(ui::liquid_radius(cx))
+                    .when(current, |this| ui::liquid_control(this, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme.text(Text::Small))
+                            .text_color(theme.muted_foreground)
+                            .child(place.to_string()),
+                    )
+            })
+            .child(card.when(ui::liquid(cx), |card| card.flex_1().min_w_0()))
             .when_some(look.drop_line, |this, edge| {
                 this.child(drop_marker(edge, cx))
             })

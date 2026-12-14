@@ -254,7 +254,11 @@ impl Render for SidebarRight {
         // colour, so there the tab carries the fade itself and is drawn uncached while it runs,
         // since a cached view replays the opacity it was first painted with.
         let hidden = self.hidden(window, cx);
-        let dissolving = theme.transparent && hidden > 0.;
+        let liquid = ui::liquid(cx);
+        let switch = liquid
+            && matches!(self.tab, SideTab::Lyrics | SideTab::Queue)
+            && self.settings.read(cx).lyrics_enabled();
+        let dissolving = (theme.transparent || liquid) && hidden > 0.;
         let tab = match self.tab {
             SideTab::Members => self.members.clone().into_any_element(),
             SideTab::Comments => self.comments.clone().into_any_element(),
@@ -282,7 +286,7 @@ impl Render for SidebarRight {
             // It lies on the chrome beside the page's sheet, which draws the only edge between
             // them. Under a see-through window the workspace lays its fill before the sheet, so a
             // blur at the sheet's edge finds the sidebar there rather than the desktop.
-            .when(!theme.transparent, |this| this.bg(theme.sidebar))
+            .when(!theme.transparent && !liquid, |this| this.bg(theme.sidebar))
             .rounded_br(foot)
             .border_color(gpui::transparent_black())
             .child(
@@ -290,19 +294,41 @@ impl Render for SidebarRight {
                     .relative()
                     .size_full()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(switch, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .justify_center()
+                                .flex_none()
+                                .py(theme.metrics.pad)
+                                .child(ui::TabBar::segmented(
+                                    "sidebar-tabs",
+                                    [
+                                        (SideTab::Queue, i18n::lookup("queue-title", None)),
+                                        (SideTab::Lyrics, i18n::lookup("lyrics-title", None)),
+                                    ],
+                                    self.tab,
+                                    cx.listener(|this, tab: &SideTab, _, cx| this.reveal(*tab, cx)),
+                                )),
+                        )
+                    })
                     .when(hidden > 0., |this| this.overflow_hidden())
                     .child(
                         div()
-                            .size_full()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
                             // At rest the tab is drawn bare, outside any layer, so whatever
                             // frosts in it keeps its backdrop.
-                            .when(hidden > 0., |this| match theme.transparent {
+                            .when(hidden > 0., |this| match theme.transparent || liquid {
                                 true => this.entering(hidden),
                                 false => this.veiled(hidden),
                             })
                             .child(tab),
                     )
-                    .when(hidden > 0. && !theme.transparent, |this| {
+                    .when(hidden > 0. && !theme.transparent && !liquid, |this| {
                         this.child(
                             div()
                                 .absolute()

@@ -324,18 +324,22 @@ impl ArtistView {
             let value = format::count(count);
             t!("artist-followers", count = count, value = &value)
         });
-        let overflow = self.saved_artist(cx).map(|artist| {
-            Picker::icon("artist-overflow", &self.popovers, "icons/ellipsis.svg")
-                .tooltip("common-more")
-                .large()
-                .left()
-                .menu(artist_menu(artist, self.playback.clone(), true, cx))
-        });
+        let overflow = || {
+            self.saved_artist(cx).map(|artist| {
+                Picker::icon("artist-overflow", &self.popovers, "icons/ellipsis.svg")
+                    .tooltip("common-more")
+                    .large()
+                    .left()
+                    .menu(artist_menu(artist, self.playback.clone(), true, cx))
+            })
+        };
         let silent = self.silent(cx);
+        let liquid = ui::liquid(cx);
         let actions = div()
             .flex()
             .items_center()
             .gap_2()
+            .when(liquid, |this| this.gap_3().children(overflow()))
             .when(!silent, |this| {
                 this.child(
                     HeroPlayButton::new(
@@ -343,19 +347,30 @@ impl ArtistView {
                         self.popular.as_ref().clone(),
                         self.playback.clone(),
                     )
-                    .load_origin(self.playing_from(cx)),
+                    .load_origin(self.playing_from(cx))
+                    .when(liquid, HeroPlayButton::round),
                 )
-                .child(
-                    HeroPlayButton::shuffle(
-                        "shuffle-artist",
-                        self.popular.as_ref().clone(),
-                        self.playback.clone(),
+                .when(!liquid, |this| {
+                    this.child(
+                        HeroPlayButton::shuffle(
+                            "shuffle-artist",
+                            self.popular.as_ref().clone(),
+                            self.playback.clone(),
+                        )
+                        .load_origin(self.playing_from(cx)),
                     )
-                    .load_origin(self.playing_from(cx)),
-                )
+                })
             })
-            .children(self.favorite_button(cx))
-            .children(overflow);
+            .children(self.favorite_button(cx).map(|button| {
+                button.when(liquid, |button| {
+                    button
+                        .secondary()
+                        .rounded_full()
+                        .size(cx.theme().metrics.control * 1.15)
+                        .px_0()
+                })
+            }))
+            .when(!liquid, |this| this.children(overflow()));
 
         let cover = artist.and_then(|artist| artist.cover_large.clone());
         let pin = self.detail.read(cx).id().map(|id| {
@@ -378,6 +393,18 @@ impl ArtistView {
 
         let banner = Sonora::global(cx).settings.read(cx).backdrops()
             && (artist.is_some_and(|artist| artist.banner.is_some()) || cover.is_some());
+        let actions = actions.when(liquid && banner, |row| {
+            row.when_some(view_cover.clone(), |row, open| {
+                row.child(
+                    Button::new("artist-view-cover")
+                        .ghost()
+                        .rounded_full()
+                        .icon("icons/image.svg")
+                        .tooltip("cover-view")
+                        .on_click(open),
+                )
+            })
+        });
         PageHero::new("artist-hero", title)
             .pending(artist.is_none() && self.detail.read(cx).is_loading())
             .pin(pin)
@@ -425,6 +452,7 @@ impl ArtistView {
         let banner = match &artist.banner {
             Some(banner) => Banner::new(banner.clone(), span, height, hero)
                 .when_some(shape, |banner, shape| banner.shape(shape)),
+            None if ui::liquid(cx) => Banner::new(artist.cover_large.clone()?, span, height, hero),
             None => Banner::new(artist.cover_large.clone()?, span, height, hero).washed(cover),
         };
         Some(banner.absolute().top(-inset).left(-inset).right(-inset))
@@ -946,10 +974,39 @@ impl ArtistView {
         Some(Origin::artist(detail.id()?.clone()).named(name))
     }
 
-    fn popular(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The newest release shares the top songs row where the sheet has room.
+    fn latest(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        if !ui::liquid(cx) || !Chrome::room(window, cx).fits(ui::Room::Wide) {
+            return None;
+        }
+        let detail = self.detail.read(cx);
+        let album = detail
+            .albums()
+            .iter()
+            .max_by_key(|album| (album.year, album.release_date))?;
+        let side = cx.theme().metrics.cover;
+        Some(
+            div()
+                .flex_none()
+                .w(side)
+                .child(
+                    cards::album_card("artist-latest", album, &self.playback, cx)
+                        .tile(side)
+                        .when_some(
+                            album
+                                .release_date
+                                .map(crate::shared::hero::release_date_label),
+                            Card::eyebrow,
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn popular(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let tracks = self.popular.clone();
         let from = self.playing_from(cx);
-        let pages = Shape::new(self.width.get(), tracks.len()).pages;
+        let pages = Shape::new(width, tracks.len()).pages;
         let queued = tracks.clone();
         let playback = self.playback.clone();
         let opened = cx.entity().downgrade();
@@ -958,7 +1015,7 @@ impl ArtistView {
             "artist-popular",
             tracks,
             self.playback.clone(),
-            self.width.get(),
+            width,
             self.popular_page,
         )
         .title("artist-popular")
@@ -1251,7 +1308,16 @@ impl Render for ArtistView {
             self.scrollbar
                 .update(cx, |bar, cx| bar.set_max_offset(None, cx));
         }
-        let columns = Shape::new(self.width.get(), self.popular.len()).columns;
+        let latest = (self.mode == Mode::Grid)
+            .then(|| self.latest(window, cx))
+            .flatten();
+        let width = match latest.is_some() {
+            true => {
+                (self.width.get() - theme.metrics.cover - theme.metrics.inset).max(Pixels::ZERO)
+            }
+            false => self.width.get(),
+        };
+        let columns = Shape::new(width, self.popular.len()).columns;
         if self.popular_columns != columns {
             self.popular_columns = columns;
             self.popular_page = 0;
@@ -1303,7 +1369,16 @@ impl Render for ArtistView {
         let banner = self.banner(inset, margin, inset + rise + cover, inset + rise, cx);
         let tracks = match (silent, self.mode) {
             (true, _) => None,
-            (false, Mode::Grid) => Some(self.popular(cx)),
+            (false, Mode::Grid) => Some(match latest {
+                None => self.popular(width, cx),
+                Some(card) => div()
+                    .flex()
+                    .items_start()
+                    .gap(theme.metrics.inset)
+                    .child(card)
+                    .child(div().flex_1().min_w_0().child(self.popular(width, cx)))
+                    .into_any_element(),
+            }),
             (false, Mode::List) => Some(self.listed(cx)),
         };
         let favorites = self.favorites_link(cx);

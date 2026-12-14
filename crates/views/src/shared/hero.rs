@@ -141,7 +141,15 @@ impl RenderOnce for HeroMetaStrip {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .when(index > 0, |this| this.child("•"))
+                    .when(ui::liquid(cx), |this| {
+                        this.px(theme.metrics.pad * 1.5)
+                            .py(theme.metrics.pad * 0.5)
+                            .rounded_full()
+                            .bg(theme.foreground.opacity(0.08))
+                            .border_1()
+                            .border_color(theme.foreground.opacity(0.08))
+                    })
+                    .when(index > 0 && !ui::liquid(cx), |this| this.child("•"))
                     .child(item),
             );
         }
@@ -210,6 +218,7 @@ impl Listing {
 pub(crate) struct HeroPlayButton {
     id: ElementId,
     listing: Listing,
+    round: bool,
     shuffled: bool,
     playback: Entity<Playback>,
 }
@@ -223,6 +232,7 @@ impl HeroPlayButton {
         Self {
             id: id.into(),
             listing: Listing::Owned(tracks),
+            round: false,
             shuffled: false,
             playback,
         }
@@ -267,6 +277,7 @@ impl HeroPlayButton {
         Self {
             id: id.into(),
             listing: Listing::Listed(table.clone()),
+            round: false,
             shuffled: false,
             playback,
         }
@@ -274,6 +285,12 @@ impl HeroPlayButton {
 
     /// The labels the Play button switches between. They are kept short and its width fits the
     /// wider of them, so the buttons beside it stay put as playback starts and stops.
+    /// The prominent circular control on a glass artist banner.
+    pub(crate) fn round(mut self) -> Self {
+        self.round = true;
+        self
+    }
+
     fn labels() -> [SharedString; 2] {
         [t!("common-play"), t!("play-pause")]
     }
@@ -345,10 +362,22 @@ impl RenderOnce for HeroPlayButton {
 
         div().flex().child(
             Button::new(self.id)
-                .label(label)
-                .reserve(reserve)
+                .when_else(
+                    self.round,
+                    |button| {
+                        button
+                            .name(label.clone())
+                            .rounded_full()
+                            .size(cx.theme().metrics.control * 1.7)
+                            .px_0()
+                    },
+                    |button| button.label(label.clone()).reserve(reserve),
+                )
                 .icon(icon)
                 .primary()
+                .when(ui::liquid(cx), |button| {
+                    button.rounded_full().px(cx.theme().metrics.pad * 2.)
+                })
                 .disabled(disabled)
                 .on_click(move |_, _, cx| {
                     playback.update(cx, |playback, cx| match playing {
@@ -522,7 +551,10 @@ impl RenderOnce for PageHero {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
 
-        let art = theme.metrics.cover;
+        let art = match ui::liquid(cx) {
+            true => theme.metrics.cover * 1.35,
+            false => theme.metrics.cover,
+        };
         let drag_start = self.drag_start.map(Rc::from);
         let starter = drag_start.clone();
         let cover_click: Option<Rc<CoverHandler>> = self.cover_click.map(Rc::from);
@@ -585,78 +617,80 @@ impl RenderOnce for PageHero {
         }
 
         row.when_some(self.pin, |hero, pin| hero.pin(pin))
-            .child({
-                let preview = self.cover_preview;
-                let artwork = |url| {
-                    Artwork::new(url)
-                        .size(art)
-                        .corner_radius(Self::cover_radius(&theme))
-                        .when(self.circle, Artwork::circle)
-                        .when_some(self.fallback.clone(), Artwork::fallback)
-                        .when(self.accent, Artwork::accent)
-                };
-                let artwork = match preview {
-                    Some(preview) => div()
-                        .relative()
-                        .child(artwork(Some(preview)))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .child(artwork(self.cover).overlay()),
-                        )
-                        .into_any_element(),
-                    None => match (self.glyph, self.cover.is_some()) {
-                        (Some(glyph), true) => ui::marked(
-                            artwork(self.cover),
-                            art,
-                            Self::cover_radius(&theme),
-                            glyph,
-                            cx,
-                        ),
-                        _ => artwork(self.cover).into_any_element(),
-                    },
-                };
-                // A placeholder tile is see-through, so over a banner the page colour under it
-                // keeps the banner from showing through.
-                let artwork = div()
-                    .map(|this| match self.circle {
-                        true => this.rounded_full(),
-                        false => this.rounded(Self::cover_radius(&theme)),
-                    })
-                    .when(self.shadowed, |this| this.bg(theme.background))
-                    .child(artwork);
-                let cover =
-                    div()
-                        .flex_none()
-                        .when_some(starter, |this, drag_start: Rc<DragStart>| {
-                            this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                                drag_start(event, window, cx)
-                            })
-                        });
-                match cover_click {
-                    // The cover viewer flies its copy out of this one and back into it.
-                    Some(on_cover) => cover
-                        .id((self.id.clone(), "cover"))
-                        .role(Role::Button)
-                        .aria_label(t!("cover-view"))
-                        .tip_label(t!("cover-view"), Perch::Above)
-                        .cursor_pointer()
-                        .on_click(move |event, window, cx| on_cover(event, window, cx))
-                        .child(
-                            Flight::new(
-                                (self.id.clone(), "cover-flight"),
+            .when(!(ui::liquid(cx) && self.circle && self.shadowed), |row| {
+                row.child({
+                    let preview = self.cover_preview;
+                    let artwork = |url| {
+                        Artwork::new(url)
+                            .size(art)
+                            .corner_radius(Self::cover_radius(&theme))
+                            .when(self.circle, Artwork::circle)
+                            .when_some(self.fallback.clone(), Artwork::fallback)
+                            .when(self.accent, Artwork::accent)
+                    };
+                    let artwork = match preview {
+                        Some(preview) => div()
+                            .relative()
+                            .child(artwork(Some(preview)))
+                            .child(
                                 div()
-                                    .when(self.cover_away, |this| this.invisible())
-                                    .child(artwork),
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .child(artwork(self.cover).overlay()),
                             )
-                            .follows(false)
-                            .seen_as(COVER_FLIGHT),
-                        )
-                        .into_any_element(),
-                    None => cover.child(artwork).into_any_element(),
-                }
+                            .into_any_element(),
+                        None => match (self.glyph, self.cover.is_some()) {
+                            (Some(glyph), true) => ui::marked(
+                                artwork(self.cover),
+                                art,
+                                Self::cover_radius(&theme),
+                                glyph,
+                                cx,
+                            ),
+                            _ => artwork(self.cover).into_any_element(),
+                        },
+                    };
+                    // A placeholder tile is see-through, so over a banner the page colour under it
+                    // keeps the banner from showing through.
+                    let artwork = div()
+                        .map(|this| match self.circle {
+                            true => this.rounded_full(),
+                            false => this.rounded(Self::cover_radius(&theme)),
+                        })
+                        .when(self.shadowed, |this| this.bg(theme.background))
+                        .child(artwork);
+                    let cover =
+                        div()
+                            .flex_none()
+                            .when_some(starter, |this, drag_start: Rc<DragStart>| {
+                                this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                    drag_start(event, window, cx)
+                                })
+                            });
+                    match cover_click {
+                        // The cover viewer flies its copy out of this one and back into it.
+                        Some(on_cover) => cover
+                            .id((self.id.clone(), "cover"))
+                            .role(Role::Button)
+                            .aria_label(t!("cover-view"))
+                            .tip_label(t!("cover-view"), Perch::Above)
+                            .cursor_pointer()
+                            .on_click(move |event, window, cx| on_cover(event, window, cx))
+                            .child(
+                                Flight::new(
+                                    (self.id.clone(), "cover-flight"),
+                                    div()
+                                        .when(self.cover_away, |this| this.invisible())
+                                        .child(artwork),
+                                )
+                                .follows(false)
+                                .seen_as(COVER_FLIGHT),
+                            )
+                            .into_any_element(),
+                        None => cover.child(artwork).into_any_element(),
+                    }
+                })
             })
             .child(
                 column

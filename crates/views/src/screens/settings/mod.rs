@@ -104,6 +104,7 @@ enum Slot {
     Opacity,
     /// The blur of the window over the desktop and of the menus over the app, as chips.
     Blur,
+    LiquidGlass,
     /// The ambient background and its motion, as chips.
     Ambient,
     Visualizer,
@@ -187,6 +188,8 @@ enum Slot {
     Side,
     Motion,
     Pace,
+    FrameCap,
+    BatterySaver,
     AdaptiveMenu,
     Version,
     Updates,
@@ -1125,6 +1128,10 @@ impl SettingsView {
                 t!("settings-background-image-detail"),
             ),
             Slot::Opacity => (t!("settings-opacity"), t!("settings-opacity-detail")),
+            Slot::LiquidGlass => (
+                t!("settings-liquid-glass"),
+                t!("settings-liquid-glass-detail"),
+            ),
             Slot::Blur => (
                 t!("settings-blur-title"),
                 format!(
@@ -1175,6 +1182,8 @@ impl SettingsView {
                 .into(),
             ),
             Slot::Motion => (t!("settings-motion"), t!("settings-motion-detail")),
+            Slot::FrameCap => (t!("settings-frame-cap"), t!("settings-frame-detail")),
+            Slot::BatterySaver => (t!("settings-frame-inactive"), t!("settings-frame-detail")),
             Slot::Pace => (t!("settings-pace"), t!("settings-pace-detail")),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Slot::ServerSideDecorations => (
@@ -1411,6 +1420,7 @@ impl SettingsView {
             Slot::BackgroundImage => self.background_image_row(cx),
             Slot::Opacity => self.opacity_row(cx),
             Slot::Blur => self.blur_row(cx),
+            Slot::LiquidGlass => self.liquid_glass_row(cx),
             Slot::FullscreenControlsAutohide => self.fullscreen_controls_autohide_row(cx),
             Slot::OsFullscreen => self.os_fullscreen_row(cx),
             Slot::PanelLyricsSize => self.panel_lyrics_size_row(cx),
@@ -1420,6 +1430,8 @@ impl SettingsView {
             Slot::Font => self.font_row(cx),
             Slot::Motion => self.motion_row(cx),
             Slot::Pace => self.pace_row(cx),
+            Slot::FrameCap => self.frame_rate_row(true, cx),
+            Slot::BatterySaver => self.frame_rate_row(false, cx),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Slot::ServerSideDecorations => self.server_side_decorations_row(cx),
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]

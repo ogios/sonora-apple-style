@@ -1,6 +1,11 @@
 use gpui::{Pixels, SharedString, TextRun, Window, px};
 use i18n::t;
 
+const ROOMY_ROW: Pixels = px(12.);
+const ROOMY_THUMB: Pixels = px(8.);
+const ROOMY_CONTROL: Pixels = px(2.);
+const ROOMY_CONTROL_SMALL: Pixels = px(4.);
+const ROOMY_INSET: Pixels = px(32.);
 const HEADER: f32 = 0.75;
 /// The text size the metrics below are drawn at. Another size scales each by its share of this.
 const DESIGN: f32 = 14.;
@@ -136,6 +141,28 @@ impl Default for Metrics {
 }
 
 impl Metrics {
+    /// Leave the compact row choice alone while making space for larger covers on glass.
+    pub fn roomy(self, rows: RowSize) -> Self {
+        let row = self.row + ROOMY_ROW;
+        let extra = match rows {
+            RowSize::Compact => Pixels::ZERO,
+            _ => ROOMY_ROW,
+        };
+        Self {
+            row,
+            table_row: self.table_row + extra,
+            table_stack: self.table_stack + extra,
+            table_thumb: self.table_thumb + extra.min(ROOMY_THUMB),
+            header: px((row / px(1.) * HEADER).round()),
+            inset: self.inset.max(ROOMY_INSET),
+            control: self.control + ROOMY_CONTROL,
+            control_small: self.control_small + ROOMY_CONTROL_SMALL,
+            thumb: self.thumb + ROOMY_THUMB,
+            title_bar: self.control + ROOMY_CONTROL + self.pad * 3.75,
+            ..self
+        }
+    }
+
     /// Table rows and their covers follow the text size both ways, so a smaller text packs a
     /// table tighter. Everything else keeps its size and only grows once the text would no
     /// longer fit it.

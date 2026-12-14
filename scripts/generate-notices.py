@@ -22,6 +22,8 @@ pinned in `Cargo.lock`.
 The binary embeds:
 
 - Inter — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
+- Pretendard Std 1.3.9 — SIL Open Font License 1.1, `assets/fonts/Pretendard-LICENSE.txt`
+- Noto Sans SC 2.004 (Regular, Medium and Bold instances of the variable font, subset to GB 2312 plus every character in the zh-CN interface text) — SIL Open Font License 1.1, `assets/fonts/NotoSansSC-LICENSE.txt`
 - Sonora Hangul, cut from Pretendard — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Vazirmatn — SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`
 - Lucide icons — ISC License, `assets/icons/lucide/LICENSE`

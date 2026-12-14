@@ -50,12 +50,19 @@ impl SettingsView {
                 Slot::RowSize,
                 Slot::Motion,
                 Slot::Pace,
+                Slot::FrameCap,
+                Slot::BatterySaver,
                 Slot::Panels,
             ]),
             Group::new("settings-group-window").rows(
-                [Slot::BackgroundImage, Slot::Opacity, Slot::Blur]
-                    .into_iter()
-                    .chain(Self::decoration_slots()),
+                [
+                    Slot::BackgroundImage,
+                    Slot::Opacity,
+                    Slot::Blur,
+                    Slot::LiquidGlass,
+                ]
+                .into_iter()
+                .chain(Self::decoration_slots()),
             ),
         ]
     }
@@ -230,6 +237,27 @@ impl SettingsView {
         );
 
         keys.into_any_element()
+    }
+
+    /// Floats the sidebar, title bar controls and player bar as Liquid Glass panels, or sets
+    /// them flush against the window edges the way they were drawn before.
+    pub(super) fn liquid_glass_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let look = self.look(cx);
+        let overrides = self.settings.read(cx).theme_overrides();
+
+        Row::switch(
+            t!("settings-liquid-glass"),
+            Switch::new("liquid-glass", look.liquid).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let liquid = !look.liquid;
+                    this.settings
+                        .update(cx, |settings, cx| settings.set_liquid_glass(liquid, cx));
+                    Theme::set(Look { liquid, ..look }, &overrides, cx);
+                    cx.notify();
+                },
+            )),
+        )
+        .into_any_element()
     }
 
     /// The blur as one row of chips: the window over the desktop, where the platform can blur
@@ -747,6 +775,39 @@ impl SettingsView {
         .flex_none();
 
         Row::tabs(t!("settings-motion"), choices).into_any_element()
+    }
+
+    pub(super) fn frame_rate_row(&self, active: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (id, label) = match active {
+            true => ("frame-cap", t!("settings-frame-cap")),
+            false => ("frame-inactive", t!("settings-frame-inactive")),
+        };
+        let current = self.settings.read(cx).frame_rate(active);
+        let mut rates = vec![0, 30, 60, 90, 120];
+        if !rates.contains(&current) {
+            rates.push(current);
+            rates.sort_unstable();
+        }
+        let choices = ui::TabBar::segmented(
+            id,
+            rates.into_iter().map(|rate| {
+                let label = match rate {
+                    0 => t!("settings-frame-off"),
+                    _ => t!("settings-frame-fps", rate = i64::from(rate)),
+                };
+                (rate, label)
+            }),
+            current,
+            cx.listener(move |this, rate: &u32, _, cx| {
+                this.settings.update(cx, |settings, cx| {
+                    settings.set_frame_rate(active, *rate, cx)
+                });
+                cx.notify();
+            }),
+        );
+        Row::tabs(label, choices)
+            .detail(t!("settings-frame-detail"))
+            .into_any_element()
     }
 
     pub(super) fn pace_row(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -114,16 +114,27 @@ impl RenderOnce for Transport {
         let (playback, big) = (&self.playback, self.big);
         let frosted = big && ambient::shown(cx);
         let waiting = waiting(cx);
+        let side = |button: Button| {
+            button.when(big && ui::liquid(cx), |button| {
+                button
+                    .glyph(cx.theme().text(ui::Text::Body) * 1.4)
+                    .size(cx.theme().metrics.control)
+                    .px_0()
+            })
+        };
 
         div()
             .flex()
             .items_center()
             .gap_2()
-            .child(shuffle(playback, frosted, cx))
-            .child(previous(playback, frosted, waiting.as_ref(), cx))
+            .when(big && ui::liquid(cx), |this| {
+                this.gap(cx.theme().metrics.pad * 1.5)
+            })
+            .child(side(shuffle(playback, frosted, cx)))
+            .child(side(previous(playback, frosted, waiting.as_ref(), cx)))
             .child(toggle(playback, big, frosted, waiting.as_ref(), cx))
-            .child(next(playback, frosted, waiting.as_ref(), cx))
-            .child(repeat(playback, frosted, cx))
+            .child(side(next(playback, frosted, waiting.as_ref(), cx)))
+            .child(side(repeat(playback, frosted, cx)))
     }
 }
 
@@ -179,6 +190,12 @@ fn toggle(
         .ghost()
         .when(frosted, Button::frosted)
         .when(!big, Button::small)
+        .when(big && ui::liquid(cx), |button| {
+            button
+                .glyph(cx.theme().text(ui::Text::Body) * 1.7)
+                .size(cx.theme().metrics.control * 1.25)
+                .px_0()
+        })
         .icon(icon)
         .tooltip_above(tooltip)
         .disabled(idle)

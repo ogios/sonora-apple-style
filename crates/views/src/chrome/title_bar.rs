@@ -115,6 +115,8 @@ impl EventEmitter<TitleBarEvent> for TitleBar {}
 
 impl TitleBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let chrome = super::Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         let navigation = router::trail(cx);
         let settings = Sonora::global(cx).settings.clone();
 
@@ -291,6 +293,9 @@ impl TitleBar {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("sidebar-right-toggle")
+                    .when(ui::liquid(cx), |button| {
+                        ui::liquid_control(button.rounded_full(), cx)
+                    })
                     .ghost()
                     .small()
                     .icon(match open {
@@ -501,7 +506,7 @@ impl Render for TitleBar {
         let end = self.items(Slot::TitleEnd, turn, window, cx);
         self.slots.settle();
         let menu = self.menu(window, cx);
-        let theme = cx.theme();
+        let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
         let navigation = self.options.navigation;
         let sidebar_right = self
@@ -539,6 +544,9 @@ impl Render for TitleBar {
             .items_center()
             .w_full()
             .h(height)
+            .when(navigation && ui::liquid(cx), |this| {
+                this.pt(theme.metrics.pad * 1.5)
+            })
             .flex_none()
             .when_some(radius, |this, radius| this.rounded_t(radius))
             // A sheet's bar is chrome, which paints its own part of any window. The page colour
@@ -547,6 +555,7 @@ impl Render for TitleBar {
                 !self.options.transparent && (self.options.sheet || !theme.transparent),
                 |this| {
                     this.bg(match self.options.sheet {
+                        true if ui::liquid(cx) => ui::liquid_ground(cx),
                         true => theme.sidebar,
                         false => theme.background,
                     })
@@ -559,6 +568,22 @@ impl Render for TitleBar {
             .border_color(match self.options.border {
                 true => theme.title_bar_border,
                 false => gpui::transparent_black(),
+            })
+            .when(navigation && ui::liquid(cx), |this| {
+                let chrome = super::Chrome::get(cx);
+                this.child(
+                    div()
+                        .absolute()
+                        .left(chrome.sidebar_left)
+                        .right(chrome.sidebar_right)
+                        .top(ui::liquid_gap(cx))
+                        .bottom_0()
+                        .rounded_t(ui::liquid_radius(cx))
+                        .bg(theme.background)
+                        .border_t_1()
+                        .border_x_1()
+                        .border_color(ui::liquid_rim(cx)),
+                )
             })
             .window_control_area(gpui::WindowControlArea::Drag)
             .on_mouse_down(
@@ -598,6 +623,9 @@ impl Render for TitleBar {
                         (false, Some(inset)) => this.pl(inset),
                         (false, None) => this.pl_3(),
                     })
+                    .when(navigation && ui::liquid(cx), |this| {
+                        this.min_w(super::Chrome::get(cx).sidebar_left + theme.metrics.pad)
+                    })
                     // The sidebar toggle sits as close to the history buttons as they sit to
                     // each other.
                     .map(|this| match navigation {
@@ -608,7 +636,16 @@ impl Render for TitleBar {
                     .when(leading, |this| {
                         this.child(window_controls(true, traffic_light))
                     })
-                    .when(navigation, |this| this.child(self.toggle())),
+                    .when(navigation, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .when(ui::liquid(cx), |this| {
+                                    ui::liquid_control(this.rounded_full(), cx)
+                                })
+                                .child(self.toggle()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -617,7 +654,20 @@ impl Render for TitleBar {
                     .min_w_0()
                     .gap(panels::spacing(window))
                     .items_center()
-                    .when(navigation, |this| this.child(start))
+                    .when(navigation, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .when(ui::liquid(cx), |this| {
+                                    ui::liquid_control(
+                                        this.rounded_full().px(theme.metrics.pad),
+                                        cx,
+                                    )
+                                })
+                                .child(start),
+                        )
+                    })
                     .when(dev_badge_shown(), |this| {
                         this.child(div().min_w_0().child(dev_badge()))
                     })

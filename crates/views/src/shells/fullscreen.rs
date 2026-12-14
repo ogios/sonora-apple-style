@@ -1210,6 +1210,11 @@ impl FullscreenView {
             .items_center()
             .gap_3()
             .w_full()
+            .when(ui::liquid(cx), |this| {
+                ui::liquid_glass(this.rounded(ui::liquid_radius(cx)), cx)
+                    .px(theme.metrics.pad * 2.)
+                    .py(theme.metrics.pad)
+            })
             .child(self.seek(cx))
             .child(
                 self.transport_row("fullscreen-transport", true, cx)
@@ -2034,7 +2039,17 @@ impl Render for FullscreenView {
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .h_full()
+                        .when_else(
+                            ui::liquid(cx),
+                            |this| {
+                                ui::liquid_glass(this.rounded(ui::liquid_radius(cx)), cx)
+                                    .self_stretch()
+                                    .my(theme.metrics.inset)
+                                    .p(theme.metrics.pad)
+                                    .overflow_hidden()
+                            },
+                            |this| this.h_full(),
+                        )
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child({
                             let panel_bounds = self.panel_bounds.clone();

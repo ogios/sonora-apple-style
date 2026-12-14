@@ -680,6 +680,37 @@ impl LibraryView {
         cx.notify();
     }
 
+    /// The shelf selected by the table menu or a sidebar link, if restricted.
+    pub(crate) fn selected_shelf(&self, cx: &App) -> Option<Shelf> {
+        self.table(self.section)
+            .filters(cx)
+            .iter()
+            .find_map(|axis| {
+                let ui::Filter::Flag(flag) = axis else {
+                    return None;
+                };
+                match (flag.key, flag.on) {
+                    (crate::shared::blend::LOCAL_ONLY, true) => Some(Shelf::Local),
+                    (crate::shared::blend::STREAMING_ONLY, true) => Some(Shelf::Streaming),
+                    _ => None,
+                }
+            })
+    }
+
+    /// The sidebar uses the same mutually exclusive filters as the table's filter menu.
+    pub(crate) fn select_shelf(&mut self, tab: LibraryTab, shelf: Shelf, cx: &mut Context<Self>) {
+        self.select(tab.into(), cx);
+        let key = match shelf {
+            Shelf::Local => crate::shared::blend::LOCAL_ONLY,
+            Shelf::Streaming => crate::shared::blend::STREAMING_ONLY,
+        };
+        self.filter(FilterChange::Flag(key, true), cx);
+        self.scrollbar
+            .read(cx)
+            .scroll()
+            .set_offset(Point::default());
+    }
+
     pub fn select(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
             self.scrollbar
@@ -739,6 +770,12 @@ impl LibraryView {
                 "icons/heart-filled.svg",
                 t!("kind-playlist"),
             ),
+            false
+                if ui::liquid(cx)
+                    && self.selected_shelf(cx).unwrap_or_else(|| self.lead(cx)) == Shelf::Local =>
+            {
+                (t!("nav-songs"), "icons/disc-3.svg", t!("nav-local"))
+            }
             false => (t!("nav-songs"), LibraryTab::Songs.icon(), t!("nav-library")),
         };
 

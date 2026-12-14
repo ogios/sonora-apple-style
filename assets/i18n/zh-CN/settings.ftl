@@ -143,6 +143,11 @@ settings-icons = 图标包
 settings-icons-detail = 选择界面使用的图标集
 settings-motion = 减少动画
 settings-motion-detail = 跳过界面动画和过渡效果
+settings-frame-cap = 前台窗口帧率上限
+settings-frame-inactive = 后台窗口帧率上限
+settings-frame-detail = 重启 Sonora 后生效
+settings-frame-off = 不限
+settings-frame-fps = { $rate } FPS
 settings-pace = 动画速度
 settings-pace-detail = 界面动画的播放速度
 settings-corners = 圆角
@@ -594,3 +599,6 @@ settings-downloading = 正在下载…
 settings-installing = 正在安装…
 
 settings-space-used = 已用空间
+
+settings-liquid-glass = 液态玻璃
+settings-liquid-glass-detail = 让侧边栏、工具栏和播放栏变成带高光边缘的圆角玻璃浮层

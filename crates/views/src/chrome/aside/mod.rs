@@ -289,6 +289,10 @@ impl RenderOnce for PanelHeader {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
 
+        let titled = self.titled
+            && !(ui::liquid(cx)
+                && matches!(self.title, "queue-title" | "lyrics-title")
+                && state::Sonora::global(cx).settings.read(cx).lyrics_enabled());
         div()
             .flex()
             .flex_none()
@@ -299,10 +303,10 @@ impl RenderOnce for PanelHeader {
             // The title starts where the section labels under it do.
             .pl_4()
             .pr_2()
-            .when(self.titled, |this| {
+            .when(titled, |this| {
                 this.child(Label::new(i18n::lookup(self.title, None)).eyebrow())
             })
-            .when(!self.titled, |this| {
+            .when(!titled, |this| {
                 this.justify_end().pr(theme.metrics.control + px(8.))
             })
             .children(self.controls)

@@ -156,6 +156,11 @@ settings-icons = Icon pack
 settings-icons-detail = Choose the icon set the interface draws from
 settings-motion = Reduce motion
 settings-motion-detail = Skip interface animations and transitions
+settings-frame-cap = Active window frame limit
+settings-frame-inactive = Inactive window frame limit
+settings-frame-detail = Takes effect after restarting Sonora
+settings-frame-off = Off
+settings-frame-fps = { $rate } FPS
 settings-pace = Animation speed
 settings-pace-detail = How fast interface animations play
 settings-corners = Corners
@@ -639,3 +644,6 @@ settings-downloading = Downloading…
 settings-installing = Installing…
 
 settings-space-used = Space used
+
+settings-liquid-glass = Liquid Glass
+settings-liquid-glass-detail = Float the sidebar, toolbar and player bar as rounded glass panels with a lit rim

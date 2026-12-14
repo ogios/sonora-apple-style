@@ -535,6 +535,7 @@ struct Appearance {
     /// Whether the app paints its frosted treatments. The key kept its old name, which stood
     /// for a blurred desktop behind the window, so a stored preference carries over.
     blur: bool,
+    liquid_glass: bool,
     fullscreen_controls_autohide: String,
     /// Whether artists, albums and playlists lay a banner or their washed cover behind the hero,
     /// and pages without a picture a darkened accent, with the hero standing lower to leave it room.
@@ -991,6 +992,7 @@ impl Default for Appearance {
             page_width: PageWidth::default().id().to_owned(),
             font_size: DEFAULT_FONT_SIZE,
             blur: true,
+            liquid_glass: true,
             fullscreen_controls_autohide: FullscreenControlsAutohide::Automatic.id().to_owned(),
             backdrops: true,
         }
@@ -1202,6 +1204,7 @@ struct StateValues {
     filters: HashMap<String, HashMap<String, FilterValue>>,
     views: HashMap<String, Mode>,
     pinned: Vec<Held>,
+    sidebar_library_open: bool,
     sidebar_pinned_open: bool,
     sidebar_full_library: bool,
     sidebar_pin_sort: String,
@@ -1245,6 +1248,7 @@ impl Default for StateValues {
             filters: HashMap::new(),
             views: HashMap::new(),
             pinned: Vec::new(),
+            sidebar_library_open: true,
             sidebar_pinned_open: false,
             sidebar_full_library: false,
             sidebar_pin_sort: String::new(),
@@ -2156,14 +2160,32 @@ impl AppSettings {
         Pace::from_id(&self.values.motion.pace)
     }
 
-    /// The shortest frame interval of the window while it is behind others. Set only in
-    /// settings.toml and read once at start.
+    /// The saved frame limit in FPS. Zero follows the display.
+    pub fn frame_rate(&self, active: bool) -> u32 {
+        match active {
+            true => self.values.motion.frame_cap,
+            false => self.values.motion.battery_saver,
+        }
+    }
+
+    /// Window options take effect at the next launch.
+    pub fn set_frame_rate(&mut self, active: bool, rate: u32, cx: &mut Context<Self>) {
+        if self.frame_rate(active) == rate {
+            return;
+        }
+        match active {
+            true => self.values.motion.frame_cap = rate,
+            false => self.values.motion.battery_saver = rate,
+        }
+        self.schedule_save(cx);
+    }
+
+    /// The shortest frame interval while the window is inactive.
     pub fn battery_saver(&self) -> Option<Duration> {
         frame_interval(self.values.motion.battery_saver)
     }
 
-    /// The shortest frame interval the window keeps even while it is in front. Set only in
-    /// settings.toml and read once at start.
+    /// The shortest frame interval while the window is active.
     pub fn frame_cap(&self) -> Option<Duration> {
         frame_interval(self.values.motion.frame_cap)
     }
@@ -2182,6 +2204,7 @@ impl AppSettings {
             transparency: self.transparency(),
             blur: self.blur(),
             blur_window: self.blur_window(),
+            liquid: self.values.appearance.liquid_glass,
             tint: None,
             tint_secondary: None,
         }
@@ -2917,6 +2940,15 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn sidebar_library_open(&self) -> bool {
+        self.state.sidebar_library_open
+    }
+
+    pub fn set_sidebar_library_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.state.sidebar_library_open = open;
+        self.schedule_state_save(cx);
+    }
+
     /// Whether the sidebar's pinned section is expanded. Collapsed on a first run.
     pub fn sidebar_pinned_open(&self) -> bool {
         self.state.sidebar_pinned_open
@@ -3207,6 +3239,10 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn set_liquid_glass(&mut self, liquid: bool, cx: &mut Context<Self>) {
+        self.values.appearance.liquid_glass = liquid;
+        self.schedule_save(cx);
+    }
     pub fn set_blur_window(&mut self, blur: bool, cx: &mut Context<Self>) {
         self.values.window.blur = blur;
         self.schedule_save(cx);

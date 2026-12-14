@@ -121,6 +121,8 @@ pub(crate) struct SearchView {
     unfold: Unfold,
     /// Whether the arrow keys are on the best match, the stop between the field and the lists.
     on_best: bool,
+    /// Active category in the glass search layout.
+    tab: Kind,
     genres: Entity<Genres>,
     playback: Entity<Playback>,
     playback_status: PlaybackStatus,
@@ -247,6 +249,7 @@ impl SearchView {
             picked: None,
             cascade: Cascade::default(),
             unfold: Unfold::default(),
+            tab: Kind::Song,
             on_best: false,
             genres,
             playback,
@@ -645,7 +648,7 @@ impl SearchView {
             return;
         }
         let stacked = stacked(window, cx);
-        let best = self.search.read(cx).best().is_some();
+        let best = !ui::liquid(cx) && self.search.read(cx).best().is_some();
         match self.cursor {
             None if best && !self.on_best => self.on_best = true,
             None => {
@@ -687,7 +690,7 @@ impl SearchView {
         };
         if row == 0 {
             self.cursor = None;
-            match self.search.read(cx).best().is_some() {
+            match !ui::liquid(cx) && self.search.read(cx).best().is_some() {
                 true => {
                     self.on_best = true;
                     self.reveal(window, cx);
@@ -1135,6 +1138,54 @@ impl SearchView {
             .into_any_element()
     }
 
+    /// Tabs filter the same seats for drawing, keyboard activation and queueing.
+    fn tabbed(&self, gutter: Sides, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let tabs = ui::TabBar::segmented(
+            "search-tabs",
+            [
+                (
+                    Kind::Song,
+                    match self
+                        .search
+                        .read(cx)
+                        .hits()
+                        .iter()
+                        .any(|hit| hit.kind() == Kind::Station)
+                    {
+                        true => t!("search-songs-stations"),
+                        false => t!("nav-songs"),
+                    },
+                ),
+                (Kind::Artist, t!("nav-artists")),
+                (Kind::Album, t!("nav-albums")),
+                (Kind::Playlist, t!("nav-playlists")),
+            ],
+            self.tab,
+            cx.listener(|this, tab: &Kind, _, cx| {
+                if this.tab != *tab {
+                    this.tab = *tab;
+                    this.cursor = None;
+                    this.on_best = false;
+                    this.mixed
+                        .read(cx)
+                        .scroll()
+                        .set_offset(gpui::point(Pixels::ZERO, Pixels::ZERO));
+                    cx.notify();
+                }
+            }),
+        )
+        .name(t!("search-results"));
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_4()
+            .child(div().flex().map(|this| gutter.pad(this)).child(tabs))
+            .child(self.deck(&Kind::ALL, gutter, None, t!("search-results"), window, cx))
+            .into_any_element()
+    }
+
     fn everything(&self, gutter: Sides, window: &Window, cx: &Context<Self>) -> AnyElement {
         let lead = div()
             .flex()
@@ -1162,7 +1213,9 @@ impl SearchView {
 
     fn result_hits<'a>(&self, combined: bool, cx: &'a App) -> &'a [Hit] {
         let search = self.search.read(cx);
-        if combined {
+        if combined && ui::liquid(cx) {
+            search.hits()
+        } else if combined {
             search.hits().get(1..).unwrap_or_default()
         } else {
             search.column_hits()
@@ -1181,7 +1234,11 @@ impl SearchView {
                 let kind = hit.kind();
                 let place = taken[seat(kind)];
                 taken[seat(kind)] += 1;
-                only.contains(&kind).then_some((at, place))
+                let shown = match only == Kind::ALL && ui::liquid(cx) {
+                    true => self.tab == kind || (self.tab == Kind::Song && kind == Kind::Station),
+                    false => only.contains(&kind),
+                };
+                shown.then_some((at, place))
             })
             .collect()
     }
@@ -1223,7 +1280,7 @@ impl SearchView {
 
         let leading = lead.is_some();
         // The songs column lists a station as a station's own card says, with no kind in front.
-        let compact = only.len() > 1 && only != SONGS;
+        let compact = !ui::liquid(cx) && only.len() > 1 && only != SONGS;
         let column = column_of(only);
         let theme = *cx.theme();
         let row = snapped(theme.metrics.list_row, window);
@@ -1284,7 +1341,7 @@ impl SearchView {
 }
 
 fn stacked(window: &Window, cx: &App) -> bool {
-    !Chrome::room(window, cx).fits(Room::Wide)
+    ui::liquid(cx) || !Chrome::room(window, cx).fits(Room::Wide)
 }
 
 fn columns(stacked: bool) -> usize {
@@ -1427,7 +1484,7 @@ impl Render for SearchView {
         let theme = *cx.theme();
         let pad = theme.metrics.inset;
         let width = Page::content_width(window, pad * 2., cx);
-        let stacked = !Chrome::room(window, cx).fits(Room::Wide);
+        let stacked = stacked(window, cx);
         let inset = match width > VAST {
             true => (width - VAST) / 2.,
             false => Pixels::ZERO,
@@ -1475,6 +1532,7 @@ impl Render for SearchView {
             Some(failure) => failure,
             None => match (asked, stacked) {
                 (false, _) => self.browse(gutter, window, cx),
+                (true, _) if ui::liquid(cx) => self.tabbed(gutter, window, cx),
                 (true, true) => self.everything(gutter, window, cx),
                 (true, false) => div()
                     .flex()

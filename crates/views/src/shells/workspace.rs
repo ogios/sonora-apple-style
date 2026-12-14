@@ -92,10 +92,11 @@ impl Workspace {
     pub fn new(
         playback: Entity<Playback>,
         queue: Entity<Queue>,
-        content: AnyView,
+        library: Entity<crate::screens::library::LibraryView>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sidebar = cx.new(SidebarLeft::new);
+        let sidebar = cx.new(|cx| SidebarLeft::new(library.clone(), cx));
+        let content = library.into();
         let sidebar_right = cx.new(|cx| SidebarRight::new(queue.clone(), playback.clone(), cx));
         let player_bar = cx.new(|cx| PlayerBar::new(playback.clone(), queue, cx));
         // The island holds still under the pointer and moves on once it leaves.
@@ -307,8 +308,19 @@ impl Render for Workspace {
         // at its width, as it is while the window is resized, so it never jumps or runs under a
         // sidebar.
         let place = move |this: Div| this.left(-overlay_width).right_0();
-
-        Chrome::publish((left, left_target), (right, right_target), reserved, cx);
+        // Keep the sheet inset even where a closed sidebar leaves it against the window.
+        let gap = match ui::liquid(cx) {
+            true => ui::liquid_gap(cx),
+            false => Pixels::ZERO,
+        };
+        let sheet_start = left.max(gap);
+        let sheet_end = right.max(gap);
+        Chrome::publish(
+            (sheet_start, left_target.max(gap)),
+            (sheet_end, right_target.max(gap)),
+            reserved,
+            cx,
+        );
         let covered = self.sidebar_right.read(cx).covers_content(window);
         let bar_height = PlayerBar::height(window, cx);
         let floating = PlayerBar::floating(window, cx);
@@ -403,11 +415,11 @@ impl Render for Workspace {
         // runs along the window's whole foot.
         let viewport = window.viewport_size().width;
         let island = floating.then(|| {
-            let page = self.settings.read(cx).player_bar_island_page();
+            let page = ui::liquid(cx) || self.settings.read(cx).player_bar_island_page();
             let (sheet, width) = match page {
                 true => (
-                    overlay_width + left,
-                    viewport - overlay_width - left - right,
+                    overlay_width + sheet_start,
+                    viewport - overlay_width - sheet_start - sheet_end,
                 ),
                 false => (Pixels::ZERO, viewport),
             };
@@ -421,7 +433,13 @@ impl Render for Workspace {
                 .island_shift
                 .get_or_insert_with(|| Sprung::at(target))
                 .follow(target, slide(), SHIFT_REST, window, cx);
-            let span = PlayerBar::island_span(sheet, width, shift, window, cx);
+            let span = match ui::liquid(cx)
+                && (PlayerBar::island_fits(width, window, cx)
+                    || ui::Room::of(width).fits(ui::Room::Roomy))
+            {
+                true => (sheet, width),
+                false => PlayerBar::island_span(sheet, width, shift, window, cx),
+            };
             self.hold_island(span, window, cx)
         });
         if island.is_none() {
@@ -511,7 +529,15 @@ impl Render for Workspace {
                     // Under an opaque window the chrome backs the whole row. A see-through one
                     // stacks the alpha of every fill laid over another, so there each sidebar and
                     // the sheet paint only their own part of it.
-                    .when(!theme.transparent, |this| this.bg(theme.sidebar))
+                    .when(!theme.transparent && !ui::liquid(cx), |this| {
+                        this.bg(theme.sidebar)
+                    })
+                    .when(ui::liquid(cx), |this| {
+                        this.bg(ui::liquid_ground(cx))
+                            .when(!ui::Backed::get(cx), |this| {
+                                this.child(ui::liquid_field(window, cx))
+                            })
+                    })
                     .rounded_b(foot)
                     // The right sidebar comes after the sheet, so a blur on the page would find
                     // nothing painted beside its right edge yet and let the desktop through
@@ -537,7 +563,9 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .ml(overlay_width)
+                            .ml(overlay_width + sheet_start - left)
+                            .mr(sheet_end - right)
+                            .mb(gap)
                             // The page lies on the chrome as a sheet. Its fill stops at the
                             // curve of each rounded corner, where the sheet's frame lays the
                             // chrome's colour instead.
@@ -618,7 +646,16 @@ impl Render for Workspace {
                                 ))
                             })
                             .child(self.swipe_cue.clone())
-                            .child(sheet_frame(corners, edges, cx)),
+                            .when_else(
+                                ui::liquid(cx),
+                                |this| {
+                                    ui::liquid_sheet(this, cx)
+                                        .rounded_t_none()
+                                        .border_t_0()
+                                        .overflow_hidden()
+                                },
+                                |this| this.child(sheet_frame(corners, edges, cx)),
+                            ),
                     )
                     .child(sidebar_right)
                     .when(overlay, |this| this.child(self.sidebar.clone())),
@@ -627,7 +664,7 @@ impl Render for Workspace {
                 div()
                     .relative()
                     .map(|bar| match (island, underlap) {
-                        (Some((left, width)), _) => bar.absolute().bottom_0().left(left).w(width),
+                        (Some((left, width)), _) => bar.absolute().bottom(gap).left(left).w(width),
                         (None, true) => bar.absolute().left_0().right_0().bottom_0(),
                         (None, false) => bar,
                     })

@@ -1039,7 +1039,16 @@ pub(crate) fn face(item: Item, slot: Slot, variant: Variant, id: SharedString, c
     let glyph = icon(item);
     let button = match (slot.stacks(), variant) {
         (true, Variant::Full) => {
-            return nav_row(id, key, theme.muted_foreground, accent).icon(glyph);
+            let row = nav_row(id, key, theme.muted_foreground, accent).icon(glyph);
+            return row.when(ui::liquid(cx), |row| {
+                row.h(theme.metrics.field)
+                    .glyph(theme.text(ui::Text::Body) * 1.35)
+                    .rounded_full()
+                    .px(theme.metrics.pad * 1.25)
+                    .gap(theme.metrics.pad * 1.5)
+                    .text_size(theme.text(ui::Text::Body))
+                    .hover(move |s| s.bg(theme.foreground.opacity(0.05)))
+            });
         }
         (true, Variant::Compact) => {
             return nav_icon(id, key, glyph, theme.muted_foreground, accent);
