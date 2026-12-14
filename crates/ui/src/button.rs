@@ -361,6 +361,10 @@ impl Button {
         self
     }
 
+    pub(crate) fn is_selected(&self) -> bool {
+        self.selected
+    }
+
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self

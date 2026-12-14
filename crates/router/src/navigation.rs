@@ -2,8 +2,17 @@ use gpui::{Context, EventEmitter};
 
 use crate::{Destination, SettingsPage};
 
+/// Keep a bounded trail of visits, including the current one.
+const HISTORY_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
 pub enum NavigationEvent {
-    Moved(Destination),
+    Moved(Destination, Direction),
 }
 
 pub struct Navigation {
@@ -47,10 +56,13 @@ impl Navigation {
             true => self.trail[self.at] = destination,
             false => {
                 self.trail.push(destination);
+                if self.trail.len() > HISTORY_LIMIT {
+                    self.trail.remove(0);
+                }
                 self.at = self.trail.len() - 1;
             }
         }
-        self.arrive(cx);
+        self.arrive(Direction::Forward, cx);
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
@@ -58,7 +70,7 @@ impl Navigation {
             return;
         }
         self.at -= 1;
-        self.arrive(cx);
+        self.arrive(Direction::Backward, cx);
     }
 
     /// Replaces the current page without leaving its stale destination in navigation history.
@@ -67,7 +79,7 @@ impl Navigation {
             return;
         }
         self.trail[self.at] = destination;
-        self.arrive(cx);
+        self.arrive(Direction::Forward, cx);
     }
 
     /// Returns from a drill-in to `parent`. Stepping back keeps the trail free of a parent,
@@ -99,14 +111,14 @@ impl Navigation {
             return;
         }
         self.at += 1;
-        self.arrive(cx);
+        self.arrive(Direction::Forward, cx);
     }
 
-    fn arrive(&mut self, cx: &mut Context<Self>) {
+    fn arrive(&mut self, direction: Direction, cx: &mut Context<Self>) {
         if self.current().in_settings() {
             self.last_settings = Some(self.current());
         }
-        cx.emit(NavigationEvent::Moved(self.current()));
+        cx.emit(NavigationEvent::Moved(self.current(), direction));
         cx.notify();
     }
 }

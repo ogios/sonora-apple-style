@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::button::Button;
-use crate::glass::{Glass as _, blurring};
+use crate::glass::{Glass as _, blurring, liquid_control, liquid_pill};
 use crate::glide::Glide;
 use crate::motion::{Motion, Motioned as _, animates};
 use crate::theme::ActiveTheme as _;
@@ -233,6 +233,50 @@ struct Rails {
     washes: [Wash; 2],
 }
 
+/// The row records tab positions during layout. Keeping both edges in the
+/// bar's state lets a second click redirect a moving lens without restarting it.
+#[derive(Default)]
+struct TabLens {
+    bounds: Rc<RefCell<Vec<gpui::Bounds<Pixels>>>>,
+    edges: Option<[crate::Sprung; 2]>,
+}
+
+impl TabLens {
+    /// Move the leading edge faster than the trailing one, stretching on a long jump.
+    fn draw(&mut self, index: usize, window: &Window, cx: &App) -> Option<Div> {
+        const LEAD: gpui::SpringConfig = gpui::SpringConfig::new(700., 48., 1.);
+        const TRAIL: gpui::SpringConfig = gpui::SpringConfig::new(330., 30., 1.);
+        const REST: f32 = 0.25;
+        let row = self.bounds.borrow();
+        let bounds = row.get(index)?;
+        let origin = row.first()?.left();
+        let left = f32::from(bounds.left() - origin);
+        let right = f32::from(bounds.right() - origin);
+        let [start, end] = self
+            .edges
+            .get_or_insert_with(|| [crate::Sprung::at(left), crate::Sprung::at(right)]);
+        let a = match left < start.position() {
+            true => LEAD,
+            false => TRAIL,
+        };
+        let b = match right > end.position() {
+            true => LEAD,
+            false => TRAIL,
+        };
+        let x = start.follow(left, a, REST, window, cx);
+        let y = end.follow(right, b, REST, window, cx);
+        Some(liquid_pill(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(x - left))
+                .w(px(y - x)),
+            cx,
+        ))
+    }
+}
+
 impl RenderOnce for TabBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
@@ -244,7 +288,8 @@ impl RenderOnce for TabBar {
             reveal,
         } = self;
         let theme = *cx.theme();
-        let glassy = blurred && blurring(cx);
+        let liquid = theme.liquid;
+        let glassy = (blurred || liquid) && blurring(cx);
         let rem = window.rem_size();
         let overrides = std::mem::take(base.style());
         // Caller styles win over the bar defaults below, so the rounding the
@@ -290,7 +335,32 @@ impl RenderOnce for TabBar {
             }
         });
 
+        // One moving capsule for exclusive tabs. Multi-selection keeps its own fills.
+        let mut selected = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.is_selected());
+        let lens = match (liquid && moving, selected.next(), selected.next()) {
+            (true, Some((index, _)), None) => {
+                let state =
+                    window.use_keyed_state((id.clone(), "lens"), cx, |_, _| TabLens::default());
+                Some(state.update(cx, |lens, cx| {
+                    (lens.bounds.clone(), lens.draw(index, window, cx))
+                }))
+            }
+            _ => None,
+        };
         let row = div()
+            .when_some(lens.as_ref(), |row, (bounds, _)| {
+                let slot = bounds.clone();
+                row.on_children_prepainted(move |children, window, _| {
+                    let mut previous = slot.borrow_mut();
+                    if previous.as_slice() != children {
+                        *previous = children;
+                        window.request_animation_frame();
+                    }
+                })
+            })
             .id(id)
             .role(gpui::accesskit::Role::TabList)
             .when_some(name, |row, name| row.aria_label(name))
@@ -319,12 +389,29 @@ impl RenderOnce for TabBar {
             })
             .children({
                 let count = items.len();
+                let mut lens = lens.and_then(|(_, drawn)| drawn);
                 items.into_iter().enumerate().map(move |(index, item)| {
-                    item.tab()
+                    let selected = item.is_selected();
+                    let item = item
+                        .tab()
                         .aria_position_in_set(index + 1)
                         .aria_size_of_set(count)
                         .flex_shrink_0()
-                        .rounded(radius)
+                        .when_else(
+                            liquid,
+                            |item| item.rounded_full(),
+                            |item| item.rounded(radius),
+                        );
+                    if selected && let Some(drawn) = lens.take() {
+                        return div()
+                            .relative()
+                            .flex()
+                            .flex_none()
+                            .child(drawn)
+                            .child(item.backgroundless())
+                            .into_any_element();
+                    }
+                    item.into_any_element()
                 })
             });
         // A glass bar has no flat fill to paint a fade with: a wash of its own thin fill hides
@@ -353,8 +440,9 @@ impl RenderOnce for TabBar {
             .bg(theme.secondary)
             .border_1()
             .border_color(theme.border)
-            .when(blurred, |bar| bar.shadow_sm())
-            .when(glassy, |bar| bar.glass(cx))
+            .when(blurred && !liquid, |bar| bar.shadow_sm())
+            .when(glassy && !liquid, |bar| bar.glass(cx))
+            .when(liquid, |bar| liquid_control(bar.rounded_full(), cx))
             .child(row)
             .when_some(rails.filter(|_| !glassy), |bar, rails| {
                 bar.children(

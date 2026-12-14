@@ -3,10 +3,13 @@ use std::time::Duration;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
+    AnyElement, Bounds, Element, GlobalElementId, InspectorElementId, LayoutId, Window, deferred,
+    div,
+};
+use gpui::{
     AnyView, App, Context, Corners, Div, Entity, FocusHandle, Pixels, Render, SpringConfig,
     StyleRefinement, px,
 };
-use gpui::{Window, deferred, div};
 use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Playback, Queue, SideTab, Sonora};
 use ui::{
@@ -48,6 +51,7 @@ pub(crate) struct Workspace {
     /// own parts instead.
     cached: bool,
     transition: Option<Entrance>,
+    departing: Vec<DepartingPage>,
     focus: FocusHandle,
     left_slide: Slide,
     right_slide: Slide,
@@ -88,6 +92,70 @@ impl Slide {
     }
 }
 
+/// A previous visit stays above its predecessor while Back slides it away.
+struct DepartingPage {
+    content: AnyView,
+    clock: Entrance,
+    from: f32,
+}
+
+/// An outgoing visual layer cannot take keyboard selection away from the active page.
+struct PassivePage {
+    child: AnyElement,
+}
+
+impl Element for PassivePage {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let listing = shown_listing(cx);
+        let layout = self.child.request_layout(window, cx);
+        restore_listing(listing, cx);
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let listing = shown_listing(cx);
+        self.child.prepaint(window, cx);
+        restore_listing(listing, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 impl Workspace {
     pub fn new(
         playback: Entity<Playback>,
@@ -118,6 +186,7 @@ impl Workspace {
             header: None,
             cached: true,
             transition: None,
+            departing: Vec::new(),
             focus: cx.focus_handle(),
             left_slide: Slide::default(),
             right_slide: Slide::default(),
@@ -207,26 +276,48 @@ impl Workspace {
         cached: bool,
         cx: &mut Context<Self>,
     ) {
+        self.departing
+            .retain(|page| page.content.entity_id() != content.entity_id());
         self.content = content;
         self.header = header;
         self.cached = cached;
         cx.notify();
     }
 
-    pub fn reveal_content(&mut self, cx: &mut Context<Self>) -> Duration {
+    pub fn reveal_content(
+        &mut self,
+        direction: router::Direction,
+        cx: &mut Context<Self>,
+    ) -> Duration {
         if cx.reduce_motion() {
             self.transition = None;
             return Duration::ZERO;
         }
 
         let entrance = Entrance::start();
-        self.transition = Some(entrance);
+        self.transition = match ui::liquid(cx)
+            && direction == router::Direction::Backward
+            && !self.departing.is_empty()
+        {
+            true => None,
+            false => Some(entrance),
+        };
         cx.notify();
         entrance.span()
     }
 
+    /// Save the outgoing view before the router installs its predecessor.
+    pub fn leave_content(&mut self) {
+        self.departing.push(DepartingPage {
+            content: self.content.clone(),
+            clock: Entrance::start(),
+            from: self.transition.map_or(0., |clock| clock.hidden()),
+        });
+    }
+
     pub fn finish_transition(&mut self, cx: &mut Context<Self>) {
-        if self.transition.take().is_some() {
+        if self.transition.take().is_some() || !self.departing.is_empty() {
+            self.departing.clear();
             cx.notify();
         }
     }
@@ -455,6 +546,44 @@ impl Render for Workspace {
         let over = island.is_some_and(|(at, width)| at < start || at + width > end);
         Chrome::set_island_clear(island.is_some() && !over, cx);
         let hidden = self.hidden(window, cx);
+        let liquid = ui::liquid(cx);
+        let inset = cx.theme().metrics.inset;
+        let shift = match liquid {
+            true => inset * hidden,
+            false => Pixels::ZERO,
+        };
+        self.departing
+            .retain(|page| liquid && !cx.reduce_motion() && page.clock.running());
+        if !self.departing.is_empty() {
+            window.request_animation_frame();
+        }
+        let departing = self
+            .departing
+            .iter()
+            .rev()
+            .map(|page| {
+                let opacity = page.clock.hidden() * (1. - page.from);
+                let offset = inset * (1. - opacity);
+                let layer = div()
+                    .id(gpui::ElementId::View(page.content.entity_id()))
+                    .absolute()
+                    .left(-overlay_width + offset)
+                    .right(-offset)
+                    .top_0()
+                    .bottom_0()
+                    .bg(cx.theme().background)
+                    .opacity(opacity)
+                    .child(page.content.clone())
+                    .child(
+                        ui::Shield::new("departing-page-shield")
+                            .absolute()
+                            .inset_0(),
+                    );
+                PassivePage {
+                    child: layer.into_any_element(),
+                }
+            })
+            .collect::<Vec<_>>();
         // The scrim is what fades the outgoing page: it is the page's own colour at
         // full strength, so covering the content with it costs no layout and the
         // content view keeps its cache. A see-through window has no such colour. The
@@ -463,7 +592,7 @@ impl Render for Workspace {
         // around it for the length of the transition — a quad can only add coverage,
         // never replace it. There the content carries the fade itself, which is the
         // same curve at the price of leaving the cached layout path while it runs.
-        let dissolving = cx.theme().transparent;
+        let dissolving = cx.theme().transparent || liquid;
         let scrim = match dissolving {
             true => 0.,
             false => hidden,
@@ -591,11 +720,14 @@ impl Render for Workspace {
                                     .flex_col()
                                     .flex_1()
                                     .min_h_0()
-                                    .when(hidden > 0., |this| this.overflow_hidden())
+                                    .when(hidden > 0. || !departing.is_empty(), |this| {
+                                        this.overflow_hidden()
+                                    })
                                     .child(
                                         div()
                                             .absolute()
-                                            .map(place)
+                                            .left(-overlay_width + shift)
+                                            .right(-shift)
                                             .top_0()
                                             .bottom_0()
                                             .flex()
@@ -606,6 +738,7 @@ impl Render for Workspace {
                                             })
                                             .child(content),
                                     )
+                                    .children(departing)
                                     .when(scrim > 0., |this| {
                                         this.child(
                                             div()
@@ -743,4 +876,12 @@ fn on_listing<A: gpui::Action>(
 /// without overshoot and stretched by the listener's animation speed.
 fn slide() -> SpringConfig {
     ui::spring(ui::paced(SLIDE).as_secs_f32(), 0.)
+}
+
+/// Restores the active table after a departing page has laid out its own rows.
+fn restore_listing(listing: Option<Box<dyn ui::Listing>>, cx: &mut App) {
+    match listing {
+        Some(listing) => ui::show_listing(listing, cx),
+        None => ui::clear_listing(cx),
+    }
 }

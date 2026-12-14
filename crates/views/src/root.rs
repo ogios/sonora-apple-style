@@ -303,8 +303,8 @@ impl Root {
         let navigation = router::trail(cx);
 
         cx.subscribe(&navigation, |this, _, event, cx| {
-            let NavigationEvent::Moved(destination) = event;
-            this.transition_to(destination.clone(), cx);
+            let NavigationEvent::Moved(destination, direction) = event;
+            this.transition_to(destination.clone(), *direction, cx);
         })
         .detach();
 
@@ -988,7 +988,12 @@ impl Root {
     /// Moves to `destination`. Opening the fullscreen player zooms it in, a move back to the
     /// workspace plays the entrance over the whole window, a move within the workspace plays it
     /// over the page, and reduced motion skips them all.
-    fn transition_to(&mut self, destination: Destination, cx: &mut Context<Self>) {
+    fn transition_to(
+        &mut self,
+        destination: Destination,
+        direction: router::Direction,
+        cx: &mut Context<Self>,
+    ) {
         if self.screens.song_detail.read(cx).lyrics_loading() {
             self.screens
                 .song_detail
@@ -1028,11 +1033,27 @@ impl Root {
             return;
         }
 
+        // Settings owns the slide between its tabs. Its navigation stays in place.
+        if self.screens.settings_open
+            && matches!(destination, Destination::Settings(_))
+            && ui::liquid(cx)
+        {
+            self.shells
+                .workspace
+                .update(cx, |workspace, cx| workspace.finish_transition(cx));
+            self.show(destination, cx);
+            return;
+        }
+        if ui::liquid(cx) && direction == router::Direction::Backward {
+            self.shells
+                .workspace
+                .update(cx, |workspace, _| workspace.leave_content());
+        }
         self.show(destination, cx);
         let enter = self
             .shells
             .workspace
-            .update(cx, |workspace, cx| workspace.reveal_content(cx));
+            .update(cx, |workspace, cx| workspace.reveal_content(direction, cx));
         self.navigation_transition = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(enter).await;
             this.update(cx, |this, cx| {
@@ -1159,6 +1180,7 @@ impl Root {
             .equalizer
             .update(cx, |view, cx| view.set_visible(equalizer, cx));
         let open = destination.in_settings();
+        let switching = open && self.screens.settings_open;
         if open != self.screens.settings_open {
             self.screens.settings_open = open;
             self.screens
@@ -1169,7 +1191,7 @@ impl Root {
             let page = *page;
             self.screens
                 .settings
-                .update(cx, |view, cx| view.select(page, cx));
+                .update(cx, |view, cx| view.select(page, switching, cx));
         }
     }
 

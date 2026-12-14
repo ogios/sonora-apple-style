@@ -254,6 +254,7 @@ impl Group {
 }
 
 pub struct SettingsView {
+    tab_slide: Option<(ui::Entrance, f32)>,
     session: Entity<Session>,
     playback: Entity<Playback>,
     /// Measures the cache and the downloads again every so often while the storage section's
@@ -534,6 +535,7 @@ impl SettingsView {
             settings,
             outputs,
             output_picker,
+            tab_slide: None,
             page: SettingsTab::General.lead(),
             search,
             typed: String::new(),
@@ -627,7 +629,17 @@ impl SettingsView {
     /// tab, unless the route is the one that carries a list asked for on the equalizer. A new route starts at the top of its tab, or at its section when that lies further
     /// down, and a route to the page already on show keeps the tab where it was scrolled. A
     /// drill-in going back to its tab returns to where the tab was scrolled when it opened.
-    pub(crate) fn select(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, page: SettingsPage, switching: bool, cx: &mut Context<Self>) {
+        self.tab_slide =
+            (switching && ui::liquid(cx) && !cx.reduce_motion() && self.page.tab() != page.tab())
+                .then(|| {
+                    let index = |tab| SettingsTab::ALL.iter().position(|item| *item == tab);
+                    let side = match index(page.tab()) > index(self.page.tab()) {
+                        true => 1.,
+                        false => -1.,
+                    };
+                    (ui::Entrance::start(), side)
+                });
         if self.page != page {
             let back = self
                 .drilled_from
@@ -2025,6 +2037,19 @@ impl Render for SettingsView {
         let body = match self.searching() {
             true => self.results(window, cx),
             false => self.tab(window, cx),
+        };
+        let body = match self.tab_slide {
+            Some((clock, side)) if clock.running() && !cx.reduce_motion() => {
+                window.request_animation_frame();
+                let hidden = clock.hidden();
+                body.relative()
+                    .left(cx.theme().metrics.inset * (side * hidden))
+                    .opacity(1. - hidden)
+            }
+            _ => {
+                self.tab_slide = None;
+                body
+            }
         };
         let destination = Destination::Settings(self.page);
         let searching = self.searching();
