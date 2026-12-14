@@ -3,5 +3,7 @@
 AWS_LC_SYS_USE_SYSTEM = "0"
 
 [alias]
+# Linux builds with glibc 2.36 or newer.
+release-relr = "rustc --locked --release -p sonora --bin sonora -- -C link-arg=-Wl,-z,pack-relative-relocs"
 prof = "run --release --package sonora --features profiler"
 prober = "run --package probe --example lyrics-prober --"
