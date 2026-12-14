@@ -408,6 +408,8 @@ const THEMES_DIRECTORY: &str = "themes";
 const DEFAULT_VOLUME: f32 = 0.7;
 /// The lowest frame rate cap settings.toml can set, so a typo cannot leave the window unusable.
 const MIN_FRAME_RATE: u32 = 15;
+const SEARCH_HISTORY: usize = 15;
+
 /// How many chosen search results the history keeps, across every provider.
 const PICKS: usize = 40;
 const DEFAULT_SIDEBAR_WIDTH: f32 = 195.;
@@ -1216,6 +1218,7 @@ struct StateValues {
     theme_variants: HashMap<String, String>,
     /// The search results the listener chose, newest first, without repeats.
     picks: Vec<Picked>,
+    search_history: Vec<String>,
     /// Missing system requirements the user asked never to hear about again, by slug.
     silenced_requirements: Vec<String>,
     /// Whether the equalizer screen shows its advanced controls, off so a first look shows only
@@ -1258,6 +1261,7 @@ impl Default for StateValues {
             system_theme: ThemeKind::Dark.id().to_owned(),
             theme_variants: HashMap::new(),
             picks: Vec::new(),
+            search_history: Vec::new(),
             silenced_requirements: Vec::new(),
             equalizer_advanced: false,
             equalizer_scratch: None,
@@ -2986,6 +2990,47 @@ impl AppSettings {
         self.state.sidebar_pin_sort = sort.map(PinSort::id).unwrap_or_default().to_owned();
         self.state.sidebar_pin_reversed = reversed;
         self.schedule_state_save(cx);
+    }
+
+    /// Recent submitted queries, separate from the hits chosen on each provider.
+    pub fn search_history(&self) -> &[String] {
+        &self.state.search_history
+    }
+
+    /// Puts `query` at the top of the recent searches, moving it there if it was already
+    /// further down, and lets the oldest go past `SEARCH_HISTORY`. Case and outer spaces do
+    /// not make a query new.
+    pub fn remember_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        let history = &mut self.state.search_history;
+        if history.first().is_some_and(|first| first == query) {
+            return;
+        }
+        history.retain(|kept| !kept.eq_ignore_ascii_case(query));
+        history.insert(0, query.to_owned());
+        history.truncate(SEARCH_HISTORY);
+        self.save_state_quietly(cx);
+    }
+
+    /// Drops one query from the recent searches.
+    pub fn forget_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let before = self.state.search_history.len();
+        self.state.search_history.retain(|kept| kept != query);
+        if self.state.search_history.len() != before {
+            self.save_state_quietly(cx);
+        }
+    }
+
+    /// Empties the recent searches.
+    pub fn clear_search_history(&mut self, cx: &mut Context<Self>) {
+        if self.state.search_history.is_empty() {
+            return;
+        }
+        self.state.search_history.clear();
+        self.save_state_quietly(cx);
     }
 
     /// The search results chosen on the providers in `slugs`, newest first.

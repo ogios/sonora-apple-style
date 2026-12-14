@@ -183,3 +183,6 @@ tags-publisher = 发行商
 tags-isrc = ISRC
 tags-comment = 备注
 tags-keep-dates = 保留文件日期
+
+search-recent-clear = 清空
+search-recent-remove = 从最近搜索中移除

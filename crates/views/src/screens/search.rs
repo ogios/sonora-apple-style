@@ -376,6 +376,7 @@ impl SearchView {
         if query.is_empty() {
             return;
         }
+        self.remember_query(&query, cx);
         let suggestions = self.suggestions.read(cx);
         if suggestions.query() == query
             && let Some(name) = suggestions.linked_query().map(str::to_owned)
@@ -780,6 +781,7 @@ impl SearchView {
     /// loaded and starts otherwise, and anything else opens its page. Either way the hit moves
     /// to the top of the search history.
     fn open_hit(&mut self, hit: Hit, cx: &mut Context<Self>) {
+        self.remember_query(&self.typed, cx);
         match hit {
             Hit::Song(_) | Hit::Station(_) => hit.toggle(&self.playback, cx),
             Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => {
@@ -1108,11 +1110,96 @@ impl SearchView {
         self.shell(id, title, body, RAIL)
     }
 
+    /// Keep submitted queries without copying partial keystrokes into history.
+    fn remember_query(&self, query: &str, cx: &mut Context<Self>) {
+        Sonora::global(cx)
+            .settings
+            .clone()
+            .update(cx, |settings, cx| settings.remember_search(query, cx));
+    }
+
+    fn recent_queries(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let history = Sonora::global(cx).settings.read(cx).search_history();
+        if history.is_empty() {
+            return None;
+        }
+        let chips = history.iter().map(|query| {
+            let label = SharedString::from(query.clone());
+            let recall = label.clone();
+            let remove = label.clone();
+            div()
+                .id(label.clone())
+                .flex()
+                .items_center()
+                .max_w_full()
+                .rounded_full()
+                .bg(cx.theme().secondary)
+                .child(
+                    Button::new("recall")
+                        .ghost()
+                        .small()
+                        .min_w_0()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.search_for(&recall, cx))),
+                )
+                .child(
+                    Button::new("forget")
+                        .small()
+                        .ghost()
+                        .icon("icons/x.svg")
+                        .tooltip("search-recent-remove")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            Sonora::global(cx)
+                                .settings
+                                .clone()
+                                .update(cx, |settings, cx| settings.forget_search(&remove, cx));
+                            cx.notify();
+                        })),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pb_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Label::new(t!("search-recent"))
+                                .eyebrow()
+                                .heading("recent-queries", 2),
+                        )
+                        .child(
+                            Button::new("clear-queries")
+                                .small()
+                                .ghost()
+                                .label(t!("search-recent-clear"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    Sonora::global(cx)
+                                        .settings
+                                        .clone()
+                                        .update(cx, |settings, cx| {
+                                            settings.clear_search_history(cx)
+                                        });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap_2().children(chips))
+                .into_any_element(),
+        )
+    }
+
     fn browse(&self, gutter: Sides, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let found = self.genres.read(cx).genres();
         let theme = *cx.theme();
         let pad = theme.metrics.inset;
         let width = Page::content_width(window, pad * 2., cx);
+        let populated = !found.is_empty();
         let plates = shelves::grid("genre", found, width, window, cx);
 
         div()
@@ -1120,11 +1207,6 @@ impl SearchView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(div().map(|this| gutter.pad(this)).child({
-                Label::new(t!("search-browse"))
-                    .eyebrow()
-                    .heading("search-browse-heading", 2)
-            }))
             .child(
                 Scroller::new("search-browse", &self.browsing)
                     .hold()
@@ -1133,6 +1215,14 @@ impl SearchView {
                     .fade_top(FADE)
                     .map(|this| gutter.pad(this))
                     .pb(pad)
+                    .children(self.recent_queries(cx))
+                    .when(populated, |this| {
+                        this.child(
+                            Label::new(t!("search-browse"))
+                                .eyebrow()
+                                .heading("search-browse-heading", 2),
+                        )
+                    })
                     .child(plates),
             )
             .into_any_element()

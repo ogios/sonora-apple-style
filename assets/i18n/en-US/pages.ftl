@@ -331,3 +331,6 @@ song-fan-plays = { $count ->
     [one] { $shown } play
    *[other] { $shown } plays
 }
+
+search-recent-clear = Clear
+search-recent-remove = Remove from recent searches
