@@ -5,3 +5,4 @@
 *.icns binary
 *.car binary
 *.ttf binary
+scripts/gpui-renderer.patch whitespace=-blank-at-eol

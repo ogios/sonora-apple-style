@@ -1,0 +1,1201 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index e2354cf..4afb0c1 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -3006,7 +3006,7 @@ pub struct WindowOptions {
+     /// Leave this `false` for windows that rely on AppKit's native titlebar dragging.
+     pub app_owns_titlebar_drag: bool,
+ 
+-    /// The minimum frame interval at all times, a frame rate cap for this window only.
++    /// The minimum frame interval while active, a frame rate cap for this window only.
+     ///
+     /// Defaults to `None`, no limit.
+     /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 03ad046..983046e 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2674,7 +2674,7 @@ impl Window {
+                     thermal_state,
+                     power_mode,
+                 )
+-                .max(frame_interval.filter(|_| should_throttle));
++                .max(frame_interval.filter(|_| should_throttle && active.get()));
+                 let animation_frame_interval = scene_animation_interval
+                     .get()
+                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
+@@ -5046,11 +5046,17 @@ impl Window {
+         self.idle_gpu_release_armed = true;
+         let handle = self.handle;
+         cx.spawn(async move |cx| {
++            let mut delay = IDLE_GPU_RELEASE;
+             loop {
+-                cx.background_executor().timer(IDLE_GPU_RELEASE).await;
+-                let now = cx.background_executor().now();
+-                let released = handle.update(cx, |_, window, _| {
+-                    if now.duration_since(window.last_present) < IDLE_GPU_RELEASE {
++                cx.background_executor().timer(delay).await;
++                let released = handle.update(cx, |_, window, cx| {
++                    // A presentation while asleep moves the deadline, not the entire timer.
++                    let idle = cx
++                        .background_executor()
++                        .now()
++                        .duration_since(window.last_present);
++                    if idle < IDLE_GPU_RELEASE {
++                        delay = IDLE_GPU_RELEASE - idle;
+                         return false;
+                     }
+                     window.platform_window.release_idle_gpu_memory();
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/client.rs b/crates/gpui_platform_linux/src/linux/wayland/client.rs
+index 602af7a..d9bd58f 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland/client.rs
+@@ -835,6 +835,11 @@ impl WaylandClientStatePtr {
+         let client = self.get_client();
+         let mut state = client.borrow_mut();
+         let closed_window = state.windows.remove(surface_id).unwrap();
++        // No surface remains in the tray. The next window creates a fresh
++        // device; other live windows must keep sharing the current one.
++        if state.windows.is_empty() {
++            state.gpu_context.borrow_mut().take();
++        }
+         if let Some(window) = state.mouse_focused_window.take()
+             && !window.ptr_eq(&closed_window)
+         {
+diff --git a/crates/gpui_platform_linux/src/linux/x11/client.rs b/crates/gpui_platform_linux/src/linux/x11/client.rs
+index 111af14..b9f7d9e 100644
+--- a/crates/gpui_platform_linux/src/linux/x11/client.rs
++++ b/crates/gpui_platform_linux/src/linux/x11/client.rs
+@@ -283,6 +283,11 @@ impl X11ClientStatePtr {
+             state.cursor_hidden_window = None;
+         }
+         state.cursor_styles.remove(&x_window);
++        // No surface remains in the tray. The next window creates a fresh
++        // device; other live windows must keep sharing the current one.
++        if state.windows.is_empty() {
++            state.gpu_context.borrow_mut().take();
++        }
+     }
+ 
+     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+diff --git a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+index 879bc12..7353b4a 100644
+--- a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
++++ b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+@@ -86,7 +86,8 @@ struct LoadedFont {
+     instantiated_weight: CosmicWeight,
+     /// empty when not variable
+     wght_coords: SmallVec<[NormalizedCoord; 4]>,
+-    /// resolved at load time so `layout_line` shares one chain across faces.
++    /// Only resolve the requested families when the primary misses a glyph.
++    pending_fallbacks: Option<(FontFallbacks, FontFeatures)>,
+     /// `Arc` keeps clone cheap on the per-run hot path.
+     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+ }
+@@ -373,6 +374,7 @@ impl CosmicTextSystemState {
+ 
+     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
+         for &font_id in font_ids {
++            self.resolve_fallbacks(font_id);
+             let Some(properties) = self.font_match_properties(font_id) else {
+                 continue;
+             };
+@@ -457,20 +459,18 @@ impl CosmicTextSystemState {
+         Ok(chain)
+     }
+ 
+-    /// The fallback chain built at `weight` during one `load_family` call, building it once.
+-    fn fallback_chain_at(
+-        &mut self,
+-        chains: &mut SmallVec<[(CosmicWeight, Arc<[(FontId, SharedString)]>); 2]>,
+-        fallbacks: Option<&FontFallbacks>,
+-        features: &FontFeatures,
+-        weight: CosmicWeight,
+-    ) -> Result<Arc<[(FontId, SharedString)]>> {
+-        if let Some((_, chain)) = chains.iter().find(|(built, _)| *built == weight) {
+-            return Ok(Arc::clone(chain));
++    fn resolve_fallbacks(&mut self, id: FontId) {
++        let Some(face) = self.loaded_fonts.get_mut(id.0) else {
++            return;
++        };
++        let Some((fallbacks, features)) = face.pending_fallbacks.take() else {
++            return;
++        };
++        let weight = face.instantiated_weight;
++        match self.fallback_chain(Some(&fallbacks), &features, weight) {
++            Result::Ok(chain) => self.loaded_fonts[id.0].user_fallback_chain = chain,
++            Err(error) => log::warn!("font: cannot resolve fallbacks: {error:#}"),
+         }
+-        let chain = self.fallback_chain(fallbacks, features, weight)?;
+-        chains.push((weight, Arc::clone(&chain)));
+-        Ok(chain)
+     }
+ 
+     #[profiling::function]
+@@ -489,11 +489,6 @@ impl CosmicTextSystemState {
+             weight,
+         );
+ 
+-        // A static face is shared by every requested weight, so its fallbacks follow the weight
+-        // it draws at. Otherwise the weight that loaded the family last would set them for all.
+-        let mut chains: SmallVec<[(CosmicWeight, Arc<[(FontId, SharedString)]>); 2]> =
+-            SmallVec::new();
+-
+         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
+         if let Some(system_fonts) = &mut self.system_fonts {
+             system_fonts.activate_family(name, &mut self.font_system);
+@@ -519,9 +514,6 @@ impl CosmicTextSystemState {
+                 if !as_fallback && !self.loaded_fonts[font_id.0].primary {
+                     continue;
+                 }
+-                let drawn = self.loaded_fonts[font_id.0].instantiated_weight;
+-                self.loaded_fonts[font_id.0].user_fallback_chain =
+-                    self.fallback_chain_at(&mut chains, fallbacks, features, drawn)?;
+                 loaded_font_ids.push(font_id);
+                 continue;
+             }
+@@ -582,16 +574,11 @@ impl CosmicTextSystemState {
+                 .and_then(|static_key| self.loaded_font_ids_by_key.get(static_key))
+                 .filter(|font_id| as_fallback || self.loaded_fonts[font_id.0].primary)
+             {
+-                let drawn = self.loaded_fonts[font_id.0].instantiated_weight;
+-                self.loaded_fonts[font_id.0].user_fallback_chain =
+-                    self.fallback_chain_at(&mut chains, fallbacks, features, drawn)?;
+                 loaded_font_ids.push(font_id);
+                 self.loaded_font_ids_by_key.insert(key, font_id);
+                 continue;
+             }
+ 
+-            let user_fallback_chain =
+-                self.fallback_chain_at(&mut chains, fallbacks, features, instantiated_weight)?;
+             let font_id = FontId(self.loaded_fonts.len());
+             loaded_font_ids.push(font_id);
+             self.loaded_fonts.push(LoadedFont {
+@@ -601,7 +588,10 @@ impl CosmicTextSystemState {
+                 primary,
+                 instantiated_weight,
+                 wght_coords,
+-                user_fallback_chain,
++                pending_fallbacks: fallbacks
++                    .filter(|f| !f.fallback_list().is_empty())
++                    .map(|f| (f.clone(), features.clone())),
++                user_fallback_chain: Arc::from([]),
+             });
+             self.loaded_font_ids_by_key.insert(key, font_id);
+             if let Some(static_key) = static_key {
+@@ -789,6 +779,7 @@ impl CosmicTextSystemState {
+             primary: false,
+             instantiated_weight,
+             wght_coords,
++            pending_fallbacks: None,
+             user_fallback_chain: Arc::from(Vec::new()),
+         });
+ 
+@@ -890,6 +881,21 @@ impl CosmicTextSystemState {
+         font_size: Pixels,
+         font_runs: &[FontRun],
+     ) -> LineLayout {
++        let mut start = 0;
++        for run in font_runs {
++            let end = start + run.len;
++            if self
++                .loaded_fonts
++                .get(run.font_id.0)
++                .is_some_and(|font| font.pending_fallbacks.is_some())
++                && text[start..end]
++                    .chars()
++                    .any(|ch| !charmap_covers(&self.loaded_fonts, run.font_id, ch))
++            {
++                self.resolve_fallbacks(run.font_id);
++            }
++            start = end;
++        }
+         if let Some(system_fonts) = &mut self.system_fonts {
+             let loaded_fonts = &self.loaded_fonts;
+             system_fonts.cover(text, &mut self.font_system, |ch| {
+@@ -1425,6 +1431,35 @@ mod tests {
+         time::{Duration, Instant},
+     };
+ 
++    #[test]
++    fn primary_text_leaves_fallbacks_cold_until_a_missing_glyph() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
++        system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
++        let mut font = gpui::font("Lilex");
++        font.fallbacks = Some(FontFallbacks::from_fonts(vec!["IBM Plex Sans".into()]));
++        let font_id = system.font_id(&font)?;
++        let draw = |text: &str| {
++            system.layout_line(
++                text,
++                gpui::px(14.),
++                &[FontRun {
++                    len: text.len(),
++                    font_id,
++                    letter_spacing: Default::default(),
++                }],
++            )
++        };
++        draw("test");
++        assert!(system.0.read().fallback_ids_by_family_cache.is_empty());
++        draw("歌词");
++        assert!(
++            !system.0.read().loaded_fonts[font_id.0]
++                .user_fallback_chain
++                .is_empty()
++        );
++        Ok(())
++    }
++
+     #[test]
+     fn all_font_names_tracks_available_families() -> Result<()> {
+         let text_system = gpui::TextSystem::new(Arc::new(
+diff --git a/crates/gpui_renderer_wgpu/src/shaders.wgsl b/crates/gpui_renderer_wgpu/src/shaders.wgsl
+index 0d071e5..edd297d 100644
+--- a/crates/gpui_renderer_wgpu/src/shaders.wgsl
++++ b/crates/gpui_renderer_wgpu/src/shaders.wgsl
+@@ -1646,8 +1646,20 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
+ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
+     let backdrop = load_backdrop(input.backdrop_id);
+     let position = input.position.xy;
+-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
+-    return backdrop_shade(backdrop, position, sampled);
++    return backdrop_shade(backdrop, position, sample_backdrop(position));
++}
++
++fn sample_backdrop(position: vec2<f32>) -> vec4<f32> {
++    // A pyramid backdrop keeps level one. Finish its last upsample only under
++    // the glass, using the same taps and rounded-up extent as fs_pyramid_up.
++    let size = vec2<f32>(textureDimensions(t_sprite));
++    var sampled: vec4<f32>;
++    if (any(size != globals.viewport_size)) {
++        sampled = pyramid_taps(position * 0.5, vec2<f32>(0.5), vec4<f32>(0.0, 0.0, size));
++    } else {
++        sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
++    }
++    return sampled;
+ }
+ 
+ // The blurred copy `sampled` at `position`, tinted, saturated and scaled by the mix amount for
+@@ -1696,6 +1708,8 @@ struct Blur {
+     radius: f32,
+     level: u32,
+     reach: vec4<f32>,
++    source_origin: vec2<f32>,
++    target_origin: vec2<f32>,
+ }
+ 
+ struct BlurVarying {
+@@ -1753,7 +1767,10 @@ fn blur_along(at: f32, start: f32, end: f32) -> f32 {
+ @fragment
+ fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
+     let blur = load_blur(0u);
+-    return gaussian_pass(input.uv, blur.direction, blur.radius, blur_extent(blur));
++    let point = input.position.xy + blur.target_origin - blur.source_origin;
++    let uv = point / vec2<f32>(textureDimensions(t_sprite));
++    let extent = blur_extent(blur) - blur.source_origin.xyxy;
++    return gaussian_pass(uv, blur.direction, blur.radius, extent);
+ }
+ 
+ // One gaussian pass along `direction` at `uv`, with `radius` as its standard deviation. Every
+diff --git a/crates/gpui_renderer_wgpu/src/shaders_backdrop_mix.wgsl b/crates/gpui_renderer_wgpu/src/shaders_backdrop_mix.wgsl
+index b2c88b1..0e6d9bb 100644
+--- a/crates/gpui_renderer_wgpu/src/shaders_backdrop_mix.wgsl
++++ b/crates/gpui_renderer_wgpu/src/shaders_backdrop_mix.wgsl
+@@ -13,7 +13,7 @@ struct BackdropMix {
+ fn fs_backdrop_mix(input: BackdropVarying) -> BackdropMix {
+     let backdrop = load_backdrop(input.backdrop_id);
+     let position = input.position.xy;
+-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
++    let sampled = sample_backdrop(position);
+     let amount = backdrop_amount(backdrop, position);
+     return BackdropMix(backdrop_tinted(backdrop, sampled) * amount, vec4<f32>(amount));
+ }
+diff --git a/crates/gpui_renderer_wgpu/src/shaders_webgl.wgsl b/crates/gpui_renderer_wgpu/src/shaders_webgl.wgsl
+index e161060..c17490a 100644
+--- a/crates/gpui_renderer_wgpu/src/shaders_webgl.wgsl
++++ b/crates/gpui_renderer_wgpu/src/shaders_webgl.wgsl
+@@ -255,7 +255,7 @@ fn load_backdrop(instance_id: u32) -> Backdrop {
+ }
+ 
+ fn load_blur(instance_id: u32) -> Blur {
+-    return Blur(vec2<f32>(0.0), 0.0, 0u, vec4<f32>(0.0));
++    return Blur(vec2<f32>(0.0), 0.0, 0u, vec4<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+ }
+ 
+ 
+diff --git a/crates/gpui_renderer_wgpu/src/system_fonts.rs b/crates/gpui_renderer_wgpu/src/system_fonts.rs
+index 413f5c1..398e53d 100644
+--- a/crates/gpui_renderer_wgpu/src/system_fonts.rs
++++ b/crates/gpui_renderer_wgpu/src/system_fonts.rs
+@@ -33,7 +33,25 @@ impl SystemFonts {
+             if face.families.iter().any(|(name, _)| name == family)
+                 && self.activated.insert(face.id)
+             {
+-                font_system.db_mut().push_face_info(face.clone());
++                let mut face = face.clone();
++                // cosmic-text shares a mapping only with faces already in its database.
++                // A TTC can supply several families activated at different times.
++                #[cfg(not(target_family = "wasm"))]
++                if let Source::File(path) = &face.source
++                    && let Some(mapped) =
++                        font_system
++                            .db()
++                            .faces()
++                            .find_map(|other| match &other.source {
++                                Source::SharedFile(file, _) if file == path => {
++                                    Some(other.source.clone())
++                                }
++                                _ => None,
++                            })
++                {
++                    face.source = mapped;
++                }
++                font_system.db_mut().push_face_info(face);
+             }
+         }
+     }
+diff --git a/crates/gpui_renderer_wgpu/src/wgpu_context.rs b/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+index 385418d..dcd2201 100644
+--- a/crates/gpui_renderer_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_context.rs
+@@ -9,14 +9,11 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use wgpu::TextureFormat;
+ 
+-/// The sizes of the memory blocks the allocator carves textures and buffers out of, from the
+-/// first block of a memory type to the most any later one grows to. The allocator always keeps
+-/// the last block of a type, and a block stays as long as any allocation lives in it, so with
+-/// `MemoryHints::MemoryUsage` an idle window held an empty 64 MiB block of VRAM, and every
+-/// full-window offscreen target left the block around it pinned by whatever small allocation
+-/// shared it. Anything larger than the block gets an allocation of its own, freed with it.
+-/// Host-visible memory, where uploads are staged, gets wgpu's floor of 4 MiB blocks.
+-const MEMORY_BLOCKS: std::ops::Range<u64> = (4 << 20)..(8 << 20);
++/// Keep both the initial and maximum pool block at the allocator floor. A window-sized
++/// target just over 4 MiB would otherwise occupy an 8 MiB block almost on its own.
++/// Larger resources get dedicated allocations that can be released independently.
++pub(crate) const BLOCK_SIZE: u64 = 4 << 20;
++const MEMORY_BLOCKS: std::ops::Range<u64> = BLOCK_SIZE..BLOCK_SIZE;
+ 
+ #[derive(Clone)]
+ pub struct WgpuContext {
+@@ -217,7 +214,20 @@ impl WgpuContext {
+         any(test, feature = "bench-support", feature = "test-support")
+     ))]
+     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+-        let instance = Self::instance(None);
++        Self::create_headless_with_backend(wgpu::Backends::VULKAN).or_else(|error| {
++            log::warn!("Headless Vulkan initialization failed: {error:#}");
++            Self::create_headless_with_backend(wgpu::Backends::GL)
++        })
++    }
++
++    #[cfg(all(
++        not(target_family = "wasm"),
++        any(test, feature = "bench-support", feature = "test-support")
++    ))]
++    fn create_headless_with_backend(
++        backends: wgpu::Backends,
++    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
++        let instance = Self::instance_with_backends(None, backends);
+         let device_id_filter = Self::device_id_filter();
+         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
+             gpui::block_on(async {
+@@ -501,8 +511,17 @@ impl WgpuContext {
+ 
+     #[cfg(not(target_family = "wasm"))]
+     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
++        Self::instance_with_backends(display, wgpu::Backends::VULKAN)
++    }
++
++    /// Initializes only the requested backend so unused EGL drivers stay unloaded.
++    #[cfg(not(target_family = "wasm"))]
++    pub(crate) fn instance_with_backends(
++        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
++        backends: wgpu::Backends,
++    ) -> wgpu::Instance {
+         wgpu::Instance::new(wgpu::InstanceDescriptor {
+-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
++            backends,
+             flags: wgpu::InstanceFlags::default(),
+             backend_options: wgpu::BackendOptions::default(),
+             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+diff --git a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+index 87ef7e8..ac4d0cc 100644
+--- a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+@@ -26,6 +26,9 @@ use web_time::Instant;
+ 
+ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+ 
++/// At this size a single optional full-frame target costs six allocation blocks.
++const LARGE_TARGET_BYTES: u64 = 24 << 20;
++
+ const INITIAL_INSTANCE_DATA_SIZE: u64 = 2 * 1024 * 1024;
+ 
+ /// How long the instance data watches its peak use before deciding whether to shrink.
+@@ -164,36 +167,41 @@ pub struct WgpuSurfaceConfig {
+     pub preferred_present_mode: Option<wgpu::PresentMode>,
+ }
+ 
++/// Compile a built-in pipeline on first use. The initializer releases its
++/// shader and layout references once the device has built the pipeline.
++type Pipeline =
++    std::cell::LazyCell<wgpu::RenderPipeline, Box<dyn FnOnce() -> wgpu::RenderPipeline>>;
++
+ struct WgpuPipelines {
+-    backdrops: wgpu::RenderPipeline,
++    backdrops: Pipeline,
+     /// The first half of a backdrop's mix on an adapter without dual-source blending, which
+     /// `backdrops` then completes additively. With dual-source blending `backdrops` mixes in one
+     /// draw and this is `None`.
+-    backdrop_punch: Option<wgpu::RenderPipeline>,
+-    gaussian: wgpu::RenderPipeline,
+-    pyramid_down: wgpu::RenderPipeline,
+-    pyramid_up: wgpu::RenderPipeline,
++    backdrop_punch: Option<Pipeline>,
++    gaussian: Pipeline,
++    pyramid_down: Pipeline,
++    pyramid_up: Pipeline,
+     /// The backdrop draw over a [`SoftBlur`]. It reads instances from a storage buffer, so an
+     /// adapter that takes them from a texture has none and always blurs through the pyramid.
+-    soft_backdrops: Option<wgpu::RenderPipeline>,
+-    blit: wgpu::RenderPipeline,
+-    composite: wgpu::RenderPipeline,
+-    masked: wgpu::RenderPipeline,
++    soft_backdrops: Option<Pipeline>,
++    blit: Pipeline,
++    composite: Pipeline,
++    masked: Pipeline,
+     /// Composites a layer blurred across only, running the gaussian down on the way.
+-    blurred: wgpu::RenderPipeline,
+-    quads: wgpu::RenderPipeline,
+-    opaque_quads: wgpu::RenderPipeline,
+-    shadows: wgpu::RenderPipeline,
+-    path_tiles: wgpu::RenderPipeline,
+-    underlines: wgpu::RenderPipeline,
+-    mono_sprites: wgpu::RenderPipeline,
+-    subpixel_sprites: Option<wgpu::RenderPipeline>,
++    blurred: Pipeline,
++    quads: Pipeline,
++    opaque_quads: Pipeline,
++    shadows: Pipeline,
++    path_tiles: Pipeline,
++    underlines: Pipeline,
++    mono_sprites: Pipeline,
++    subpixel_sprites: Option<Pipeline>,
+     /// The same glyphs for when they land in an offscreen layer rather than the frame; see
+     /// `fs_subpixel_sprite_layered`.
+-    subpixel_sprites_layered: Option<wgpu::RenderPipeline>,
+-    poly_sprites: wgpu::RenderPipeline,
++    subpixel_sprites_layered: Option<Pipeline>,
++    poly_sprites: Pipeline,
+     #[allow(dead_code)]
+-    surfaces: wgpu::RenderPipeline,
++    surfaces: Pipeline,
+     /// The colour target custom shader pipelines are created against, the same as quads draw to.
+     custom_target: wgpu::ColorTargetState,
+     /// A pipeline per custom shader, created the first time a frame draws it. A shader that
+@@ -349,6 +357,9 @@ struct BlurParams {
+     /// The part of the frame the pass reads, as left, top, right and bottom in frame pixels.
+     /// Taps past it drop out, as they do past the frame's edges.
+     reach: [f32; 4],
++    /// Frame origins of the input and output for a cropped gaussian pass.
++    source_origin: [f32; 2],
++    target_origin: [f32; 2],
+ }
+ 
+ /// The area an open layer is composited through and the part of the frame its blur reads.
+@@ -374,6 +385,7 @@ const LAYER_DEPTH: usize = 8;
+ /// An offscreen render target that is created the first time a frame needs it and released
+ /// once it has gone `IDLE_RELEASE` without use.
+ struct Scratch {
++    origin: [u32; 2],
+     texture: wgpu::Texture,
+     view: wgpu::TextureView,
+     used: Instant,
+@@ -411,6 +423,7 @@ impl Scratch {
+         Self {
+             texture,
+             view,
++            origin: [0; 2],
+             used: now,
+             bind_group: OnceCell::new(),
+         }
+@@ -952,48 +965,21 @@ impl WgpuRenderer {
+     where
+         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+     {
+-        let window_handle = window
+-            .window_handle()
+-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+-
+-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+-            // Fall back to the display handle already provided via InstanceDescriptor::display.
+-            raw_display_handle: None,
+-            raw_window_handle: window_handle.as_raw(),
+-        };
+-
+-        // Use the existing context's instance if available, otherwise create a new one.
+-        // The surface must be created with the same instance that will be used for
+-        // adapter selection, otherwise wgpu will panic.
+-        let instance = gpu_context
+-            .borrow()
+-            .as_ref()
+-            .map(|ctx| ctx.instance.clone())
+-            .unwrap_or_else(|| WgpuContext::instance(Some(Box::new(window.clone()))));
+-
+-        // Safety: The caller guarantees that the window handle is valid for the
+-        // lifetime of this renderer. In practice, the RawWindow struct is created
+-        // from the native window handles and the surface is dropped before the window.
+-        let surface = unsafe {
+-            instance
+-                .create_surface_unsafe(target)
+-                .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?
+-        };
+-
+         let mut ctx_ref = gpu_context.borrow_mut();
+         let surface_configured = ctx_ref.is_none();
+-        let context = match ctx_ref.as_mut() {
++        let surface = match ctx_ref.as_ref() {
+             Some(context) => {
++                let surface = create_surface(&context.instance, window.window_handle()?.as_raw())?;
+                 context.check_compatible_with_surface(&surface)?;
+-                context
++                surface
++            }
++            None => {
++                let (context, surface) = create_context(window, &config, compositor_gpu, false)?;
++                *ctx_ref = Some(context);
++                surface
+             }
+-            None => ctx_ref.insert(WgpuContext::new(
+-                instance,
+-                &surface,
+-                &config,
+-                compositor_gpu,
+-            )?),
+         };
++        let context = ctx_ref.as_mut().expect("graphics context initialized");
+ 
+         let atlas = Arc::new(WgpuAtlas::from_context(context));
+ 
+@@ -1118,7 +1104,7 @@ impl WgpuRenderer {
+         // `WgpuRendererCore::software`.
+         let copied = adapter.get_info().device_type == wgpu::DeviceType::Cpu
+             && surface_caps.usages.contains(wgpu::TextureUsages::COPY_DST);
+-        let surface_config = wgpu::SurfaceConfiguration {
++        let mut surface_config = wgpu::SurfaceConfiguration {
+             usage: match copied {
+                 true => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                 false => wgpu::TextureUsages::RENDER_ATTACHMENT,
+@@ -1136,6 +1122,7 @@ impl WgpuRenderer {
+             view_formats: vec![],
+         };
+ 
++        tune_frame_latency(&mut surface_config);
+         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
+     }
+ 
+@@ -1465,59 +1452,74 @@ impl WgpuRendererCore {
+             write_mask: wgpu::ColorWrites::ALL,
+         };
+ 
+-        let create_pipeline = |name: &str,
+-                               vs_entry: &str,
+-                               fs_entry: &str,
++        let create_pipeline = |name: &'static str,
++                               vs_entry: &'static str,
++                               fs_entry: &'static str,
+                                globals_layout: &wgpu::BindGroupLayout,
+                                data_layout: &wgpu::BindGroupLayout,
+                                texture_layout: Option<&wgpu::BindGroupLayout>,
+                                topology: wgpu::PrimitiveTopology,
+                                color_targets: &[Option<wgpu::ColorTargetState>],
+                                depth_write_enabled: bool,
+-                               module: &wgpu::ShaderModule| {
+-            let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
+-            bind_group_layouts.extend(texture_layout.map(Some));
+-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+-                label: Some(&format!("{name}_layout")),
+-                bind_group_layouts: &bind_group_layouts,
+-                immediate_size: 0,
+-            });
++                               module: &wgpu::ShaderModule|
++         -> Pipeline {
++            let device = device.clone();
++            let module = module.clone();
++            let globals_layout = globals_layout.clone();
++            let data_layout = data_layout.clone();
++            let texture_layout = texture_layout.cloned();
++            let color_targets = color_targets.to_vec();
++            std::cell::LazyCell::new(Box::new(move || {
++                let module = &module;
++                let globals_layout = &globals_layout;
++                let data_layout = &data_layout;
++                let texture_layout = texture_layout.as_ref();
++                let color_targets = color_targets.as_slice();
++                let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
++                bind_group_layouts.extend(texture_layout.map(Some));
++                let pipeline_layout =
++                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++                        label: Some(&format!("{name}_layout")),
++                        bind_group_layouts: &bind_group_layouts,
++                        immediate_size: 0,
++                    });
+ 
+-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+-                label: Some(name),
+-                layout: Some(&pipeline_layout),
+-                vertex: wgpu::VertexState {
+-                    module,
+-                    entry_point: Some(vs_entry),
+-                    buffers: &[],
+-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+-                },
+-                fragment: Some(wgpu::FragmentState {
+-                    module,
+-                    entry_point: Some(fs_entry),
+-                    targets: color_targets,
+-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+-                }),
+-                primitive: wgpu::PrimitiveState {
+-                    topology,
+-                    strip_index_format: None,
+-                    front_face: wgpu::FrontFace::Ccw,
+-                    cull_mode: None,
+-                    polygon_mode: wgpu::PolygonMode::Fill,
+-                    unclipped_depth: false,
+-                    conservative: false,
+-                },
+-                depth_stencil: DEPTH_PREPASS.then(|| wgpu::DepthStencilState {
+-                    format: DEPTH_FORMAT,
+-                    depth_write_enabled: Some(depth_write_enabled),
+-                    depth_compare: Some(wgpu::CompareFunction::Greater),
+-                    stencil: wgpu::StencilState::default(),
+-                    bias: wgpu::DepthBiasState::default(),
+-                }),
+-                multisample: wgpu::MultisampleState::default(),
+-                multiview_mask: None,
+-                cache: None,
+-            })
++                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                    label: Some(name),
++                    layout: Some(&pipeline_layout),
++                    vertex: wgpu::VertexState {
++                        module,
++                        entry_point: Some(vs_entry),
++                        buffers: &[],
++                        compilation_options: wgpu::PipelineCompilationOptions::default(),
++                    },
++                    fragment: Some(wgpu::FragmentState {
++                        module,
++                        entry_point: Some(fs_entry),
++                        targets: color_targets,
++                        compilation_options: wgpu::PipelineCompilationOptions::default(),
++                    }),
++                    primitive: wgpu::PrimitiveState {
++                        topology,
++                        strip_index_format: None,
++                        front_face: wgpu::FrontFace::Ccw,
++                        cull_mode: None,
++                        polygon_mode: wgpu::PolygonMode::Fill,
++                        unclipped_depth: false,
++                        conservative: false,
++                    },
++                    depth_stencil: DEPTH_PREPASS.then(|| wgpu::DepthStencilState {
++                        format: DEPTH_FORMAT,
++                        depth_write_enabled: Some(depth_write_enabled),
++                        depth_compare: Some(wgpu::CompareFunction::Greater),
++                        stencil: wgpu::StencilState::default(),
++                        bias: wgpu::DepthBiasState::default(),
++                    }),
++                    multisample: wgpu::MultisampleState::default(),
++                    multiview_mask: None,
++                    cache: None,
++                })
++            }))
+         };
+ 
+         // A backdrop mixes the blurred copy into what it covers instead of laying it over, since
+@@ -2064,7 +2066,7 @@ impl WgpuRendererCore {
+         Ok(target)
+     }
+ 
+-    /// Blurs a source and returns the target holding the result, at full size. A `spare` source
++    /// Blurs a source and returns its last level. A `spare` source
+     /// is a layer nothing reads again, so the blur writes its result back into it rather than
+     /// into a full-size target of its own.
+     fn blur_source(
+@@ -2106,11 +2108,14 @@ impl WgpuRendererCore {
+         reach: Bounds<ScaledPixels>,
+         instance_offset: &mut u64,
+     ) -> Result<wgpu::TextureView> {
+-        let scratch = self.gaussian_across(encoder, source, sigma, clip, reach, instance_offset)?;
++        let (scratch, origin, _) =
++            self.gaussian_across(encoder, source, sigma, clip, reach, instance_offset)?;
+         let down = self.write_params(
+             "gaussian_down_bind_group",
+             instance_offset,
+             &BlurParams {
++                source_origin: origin,
++                target_origin: [0.; 2],
+                 direction: [0., 1.],
+                 radius: sigma,
+                 level: 0,
+@@ -2145,21 +2150,46 @@ impl WgpuRendererCore {
+         clip: Option<Bounds<ScaledPixels>>,
+         reach: Bounds<ScaledPixels>,
+         instance_offset: &mut u64,
+-    ) -> Result<wgpu::TextureView> {
++    ) -> Result<(wgpu::TextureView, [f32; 2], [f32; 2])> {
++        let margin = (sigma * GAUSSIAN_REACH).ceil() + 2.;
++        let [x, y, width, height] = clip
++            .map_or([0, 0, self.frame_size.0, self.frame_size.1], |clip| {
++                self.scissor(clip.dilate(ScaledPixels(margin)), 1)
++            });
++        let origin = [x as f32, y as f32];
+         let across = self.write_params(
+             "gaussian_across_bind_group",
+             instance_offset,
+             &BlurParams {
++                source_origin: [0.; 2],
++                target_origin: origin,
+                 direction: [1., 0.],
+                 radius: sigma,
+                 level: 0,
+                 reach: corners_of(reach),
+             },
+         )?;
+-        let scratch = self.filter_view(FilterTarget::Scratch);
++        // Reuse the largest tile so far, rounded up to avoid reallocating
++        // as text moves by a pixel. The following pass consumes it immediately.
++        let slot = &mut self.resources.filter_targets.scratch;
++        let (w, h) = slot
++            .as_ref()
++            .map_or((0, 0), |t| (t.texture.width(), t.texture.height()));
++        let size = (
++            w.max(width.max(1).next_multiple_of(64))
++                .min(self.frame_size.0),
++            h.max(height.max(1).next_multiple_of(64))
++                .min(self.frame_size.1),
++        );
++        if (w, h) != size {
++            *slot = None;
++        }
++        let scratch = self.sized_filter_view(FilterTarget::Scratch, size);
++        if let Some(tile) = &mut self.resources.filter_targets.scratch {
++            tile.origin = [x, y];
++        }
+         let gaussian = self.resources().pipelines.gaussian.clone();
+-        let reach = (sigma * GAUSSIAN_REACH).ceil() + 1.;
+-        let within = clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(reach)), 1));
++        let within = Some([0, 0, width, height]);
+         self.fullscreen_pass(
+             encoder,
+             "gaussian_across",
+@@ -2169,12 +2199,12 @@ impl WgpuRendererCore {
+             &across,
+             within,
+         );
+-        Ok(scratch)
++        Ok((scratch, origin, [size.0 as f32, size.1 as f32]))
+     }
+ 
+     /// Blurs a source with a [`Pyramid`]: down to the deepest level, a gaussian across and down
+-    /// there, and back up to full size. Returns the target holding the result: level zero, or a
+-    /// `spare` source.
++    /// there, then back up into a spare layer source. A backdrop instead samples level one
++    /// and finishes the last upsample as it draws, without a full-size output texture.
+     fn pyramid_blur(
+         &mut self,
+         encoder: &mut wgpu::CommandEncoder,
+@@ -2193,6 +2223,8 @@ impl WgpuRendererCore {
+                 label,
+                 instance_offset,
+                 &BlurParams {
++                    source_origin: [0.; 2],
++                    target_origin: [0.; 2],
+                     direction,
+                     radius,
+                     level: level as u32,
+@@ -2205,11 +2237,8 @@ impl WgpuRendererCore {
+             .collect::<Result<Vec<_>>>()?;
+         let across = params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?;
+         let along = params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?;
+-        let levels: Vec<wgpu::TextureView> = (0..=deepest)
+-            .map(|level| match (level, spare) {
+-                (0, true) => source.clone(),
+-                _ => self.filter_view(FilterTarget::Level(level)),
+-            })
++        let levels: Vec<wgpu::TextureView> = std::iter::once(source.clone())
++            .chain((1..=deepest).map(|level| self.filter_view(FilterTarget::Level(level))))
+             .collect();
+         let spread = self.filter_view(FilterTarget::Spread(deepest));
+         let resources = self.resources();
+@@ -2225,15 +2254,11 @@ impl WgpuRendererCore {
+         };
+ 
+         for level in 1..=deepest {
+-            let from = match level {
+-                1 => source,
+-                _ => &levels[level - 1],
+-            };
+             self.fullscreen_pass(
+                 encoder,
+                 "pyramid_down",
+                 &down,
+-                from,
++                &levels[level - 1],
+                 &levels[level],
+                 &reads[level - 1],
+                 within(level, pyramid.down_margin(level)),
+@@ -2257,7 +2282,8 @@ impl WgpuRendererCore {
+             &along,
+             within(deepest, pyramid.along_margin()),
+         );
+-        for level in (0..deepest).rev() {
++        let last = usize::from(!spare);
++        for level in (last..deepest).rev() {
+             self.fullscreen_pass(
+                 encoder,
+                 "pyramid_up",
+@@ -2268,7 +2294,7 @@ impl WgpuRendererCore {
+                 within(level, pyramid.up_margin(level)),
+             );
+         }
+-        Ok(levels[0].clone())
++        Ok(levels[last].clone())
+     }
+ 
+     /// Blurs a backdrop's source with a [`SoftBlur`] and returns its deepest level, which the soft
+@@ -2288,6 +2314,8 @@ impl WgpuRendererCore {
+                 label,
+                 instance_offset,
+                 &BlurParams {
++                    source_origin: [0.; 2],
++                    target_origin: [0.; 2],
+                     direction,
+                     radius,
+                     level: level as u32,
+@@ -2423,6 +2451,14 @@ impl WgpuRendererCore {
+     /// The view of one filter target, created at the surface's size (shrunk for a blur level) if
+     /// no frame has drawn through it since it was last released.
+     fn filter_view(&mut self, target: FilterTarget) -> wgpu::TextureView {
++        let size = shrunk(
++            (self.frame_size.0.max(1), self.frame_size.1.max(1)),
++            target.shrink(),
++        );
++        self.sized_filter_view(target, size)
++    }
++
++    fn sized_filter_view(&mut self, target: FilterTarget, size: (u32, u32)) -> wgpu::TextureView {
+         let format = self.target_format;
+         let usage = match (target, self.software) {
+             // A software adapter copies the frame into the window; see `software`.
+@@ -2449,10 +2485,7 @@ impl WgpuRendererCore {
+             }
+             _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+         };
+-        let size = shrunk(
+-            (self.frame_size.0.max(1), self.frame_size.1.max(1)),
+-            target.shrink(),
+-        );
++
+         let now = self.frame_time;
+         let resources = self.resources_mut();
+         let device = &resources.device;
+@@ -2488,6 +2521,7 @@ impl WgpuRenderer {
+         }
+         self.surface_config.width = clamped_width.max(1);
+         self.surface_config.height = clamped_height.max(1);
++        tune_frame_latency(&mut self.surface_config);
+         self.discard_held_frame();
+ 
+         let Some(core) = self.core_mut() else {
+@@ -3658,7 +3692,7 @@ impl WgpuRendererCore {
+         let (blurred, composite) = match (folded, layer.filter.blurs()) {
+             (Some(sigma), _) => {
+                 mask.pad = sigma;
+-                let across = self.gaussian_across(
++                let (across, origin, size) = self.gaussian_across(
+                     encoder,
+                     &source,
+                     sigma,
+@@ -3666,6 +3700,8 @@ impl WgpuRendererCore {
+                     reach,
+                     instance_offset,
+                 )?;
++                mask.texture_origin = origin;
++                mask.texture_size = size;
+                 (across, Composite::Blurred)
+             }
+             (None, true) => (
+@@ -3730,11 +3766,11 @@ impl WgpuRendererCore {
+         key: Vec<u8>,
+         region: [u32; 4],
+     ) {
+-        let Some(source) = self
++        let Some((source, [x, y])) = self
+             .resources
+             .filter_targets
+             .holding(blurred)
+-            .map(|target| target.texture.clone())
++            .map(|target| (target.texture.clone(), target.origin))
+         else {
+             return;
+         };
+@@ -3763,8 +3799,8 @@ impl WgpuRendererCore {
+                 texture: &source,
+                 mip_level: 0,
+                 origin: wgpu::Origin3d {
+-                    x: left,
+-                    y: top,
++                    x: left - x,
++                    y: top - y,
+                     z: 0,
+                 },
+                 aspect: wgpu::TextureAspect::All,
+@@ -3957,6 +3993,24 @@ impl WgpuRendererCore {
+         lifted.clear();
+         lift_of.clear();
+         lift_of.resize(scene.effects.len(), NOT_LIFTED);
++        // Each extra slot can keep two full-frame textures. Once a single texture
++        // exceeds the allocation block, draw overlapping groups in place instead.
++        let bytes = u64::from(self.frame_size.0)
++            * u64::from(self.frame_size.1)
++            * u64::from(self.target_format.block_copy_size(None).unwrap_or(4));
++        let slots = match bytes > crate::wgpu_context::BLOCK_SIZE {
++            true => 1,
++            false => LIFT_SLOTS,
++        };
++        // At 4K even the first lift slot can cost more than 30 MiB. Draw
++        // leaves in place using the ordinary layer stack instead.
++        if bytes >= LARGE_TARGET_BYTES {
++            lifts.resize(groups.len(), None);
++            self.lifts = lifts;
++            self.lifted = lifted;
++            self.lift_of_effect = lift_of;
++            return;
++        }
+         // The group each layer belongs to, borrowed from `lift_of` until the groups are known.
+         for (index, group) in groups.iter().enumerate() {
+             for member in group {
+@@ -4060,7 +4114,7 @@ impl WgpuRendererCore {
+                         })
+                     })
+             };
+-            let Some(slot) = (0..LIFT_SLOTS).find(|slot| !clashes(*slot)) else {
++            let Some(slot) = (0..slots).find(|slot| !clashes(*slot)) else {
+                 continue;
+             };
+             contents[slot].push(content);
+@@ -4195,6 +4249,8 @@ impl WgpuRendererCore {
+                     "gaussian_across_bind_group",
+                     instance_offset,
+                     &BlurParams {
++                        source_origin: [0.; 2],
++                        target_origin: [0.; 2],
+                         direction: [1., 0.],
+                         radius: sigma,
+                         level: 0,
+@@ -4208,6 +4264,8 @@ impl WgpuRendererCore {
+                         "gaussian_down_bind_group",
+                         instance_offset,
+                         &BlurParams {
++                            source_origin: [0.; 2],
++                            target_origin: [0.; 2],
+                             direction: [0., 1.],
+                             radius: sigma,
+                             level: 0,
+@@ -4333,6 +4391,8 @@ impl WgpuRendererCore {
+                     label,
+                     instance_offset,
+                     &BlurParams {
++                        source_origin: [0.; 2],
++                        target_origin: [0.; 2],
+                         direction,
+                         radius,
+                         level: level as u32,
+@@ -4517,23 +4577,19 @@ impl WgpuRendererCore {
+             };
+             let range = range.clone();
+             let blur = self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
+-            let (level, region) = match blur.soft {
++            let (level, margin) = match blur.soft {
+                 // The B-spline reads two texels of the deepest level past the one a pixel falls
+                 // in, as far as the blur's last pass writes.
+-                Some(soft) => (
+-                    soft.levels,
+-                    self.scissor(
+-                        blur.clip
+-                            .unwrap_or_default()
+-                            .dilate(ScaledPixels(soft.along_margin())),
+-                        1 << soft.levels,
+-                    ),
+-                ),
+-                None => (
+-                    0,
+-                    self.scissor(blur.clip.unwrap_or_default().dilate(ScaledPixels(2.)), 1),
+-                ),
++                Some(soft) => (soft.levels, soft.along_margin()),
++                None => match BlurPasses::for_sigma(blur.sigma) {
++                    BlurPasses::Pyramid(pyramid) => (1, pyramid.up_margin(1)),
++                    BlurPasses::Gaussian(_) => (0, 2.),
++                },
+             };
++            let region = self.scissor(
++                blur.clip.unwrap_or_default().dilate(ScaledPixels(margin)),
++                1 << level,
++            );
+             let order = scene.backdrops[range.start].order;
+             let run = plans.len();
+             if !self.resources.backdrop_cache.keys(run) {
+@@ -5558,6 +5614,7 @@ impl WgpuRenderer {
+         if let Some(mode) = config.preferred_present_mode {
+             self.surface_config.present_mode = mode;
+         }
++        tune_frame_latency(&mut self.surface_config);
+ 
+         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
+             RendererState::Ready {
+@@ -5667,14 +5724,8 @@ impl WgpuRenderer {
+             // may need more time to come back (e.g. after suspend/resume).
+             std::thread::sleep(std::time::Duration::from_millis(350));
+ 
+-            let instance = WgpuContext::instance(Some(Box::new(window.clone())));
+-            let surface = create_surface(&instance, window_handle.as_raw())?;
+-            let new_context = WgpuContext::new_rejecting_software(
+-                instance,
+-                &surface,
+-                &config,
+-                self.compositor_gpu,
+-            )?;
++            let (new_context, surface) =
++                create_context(window, &config, self.compositor_gpu, true)?;
+             *gpu_context.borrow_mut() = Some(new_context);
+             surface
+         } else {
+@@ -6367,10 +6418,62 @@ fn shrunk(size: (u32, u32), shrink: u32) -> (u32, u32) {
+     (size.0.div_ceil(shrink), size.1.div_ceil(shrink))
+ }
+ 
++/// Request one fewer swapchain image on large Linux mailbox surfaces. The
++/// backend clamps the request to the supported range. Revisit it on resize.
++fn tune_frame_latency(config: &mut wgpu::SurfaceConfiguration) {
++    let bytes = u64::from(config.width)
++        * u64::from(config.height)
++        * u64::from(config.format.block_copy_size(None).unwrap_or(4));
++    config.desired_maximum_frame_latency = match cfg!(target_os = "linux")
++        && config.present_mode == wgpu::PresentMode::Mailbox
++        && bytes >= LARGE_TARGET_BYTES
++    {
++        true => 1,
++        false => 2,
++    };
++}
++
+ fn instance_range(range: Range<usize>) -> Range<u32> {
+     range.start as u32..range.end as u32
+ }
+ 
++/// Tries Vulkan through device and surface configuration before initializing EGL.
++#[cfg(not(target_family = "wasm"))]
++fn create_context<W>(
++    window: &W,
++    config: &WgpuSurfaceConfig,
++    compositor_gpu: Option<CompositorGpuHint>,
++    reject_software: bool,
++) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)>
++where
++    W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
++{
++    let handle = window.window_handle()?.as_raw();
++    let mut failures = Vec::new();
++    for backend in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
++        let attempt: anyhow::Result<_> = (|| {
++            let instance =
++                WgpuContext::instance_with_backends(Some(Box::new(window.clone())), backend);
++            let surface = create_surface(&instance, handle)?;
++            let context = match reject_software {
++                true => {
++                    WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)?
++                }
++                false => WgpuContext::new(instance, &surface, config, compositor_gpu)?,
++            };
++            Ok((context, surface))
++        })();
++        match attempt {
++            Ok(prepared) => return Ok(prepared),
++            Err(error) => {
++                log::warn!("Graphics backend {backend:?} failed: {error:#}");
++                failures.push(format!("{backend:?}: {error:#}"));
++            }
++        }
++    }
++    anyhow::bail!("No usable graphics backend: {}", failures.join("; "))
++}
++
+ #[cfg(not(target_family = "wasm"))]
+ fn create_surface(
+     instance: &wgpu::Instance,
+@@ -6762,6 +6865,31 @@ mod tests {
+         scene
+     }
+ 
++    /// A tile away from the origin samples the same pixels as a full lift
++    /// target, including after moving its result into the layer cache.
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn cropped_gaussian_matches_full_target_and_cached_copy() -> anyhow::Result<()> {
++        let size = device_size(96, 64);
++        let scene = blurred_squares(point(28., 20.), point(0.25, 0.5), point(62., 20.));
++        let mut full = WgpuHeadlessRenderer::new()?;
++        let expected = full.render_scene_to_image(&scene, size)?;
++        let mut tiled = WgpuHeadlessRenderer::new()?;
++        tiled.core.unlifted = true;
++        for _ in 0..3 {
++            assert!(tiled.render_scene_to_image(&scene, size)? == expected);
++        }
++        let tile = tiled
++            .core
++            .resources
++            .filter_targets
++            .scratch
++            .as_ref()
++            .unwrap();
++        assert!(tile.origin[0] > 0 && tile.texture.width() < 96);
++        Ok(())
++    }
++
+     /// A frame that composites blurred layers from the copies earlier frames kept matches the
+     /// frame that drew and blurred them, and a layer whose contents moved is drawn again next to
+     /// one still reused.
+@@ -7038,6 +7166,16 @@ mod tests {
+             let mut renderer =
+                 WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+             let image = renderer.render_scene_to_image(&scene(coarse), size)?;
++            assert!(
++                renderer.core.resources.filter_targets.levels[0].is_none(),
++                "a wide backdrop should never allocate a full-size blur result"
++            );
++            let cached = renderer.render_scene_to_image(&scene(coarse), size)?;
++            let reused = renderer.render_scene_to_image(&scene(coarse), size)?;
++            assert!(
++                cached == image && reused == image,
++                "cached glass changed the image"
++            );
+             let level = renderer
+                 .core
+                 .backdrop_plans
+@@ -7048,7 +7186,10 @@ mod tests {
+         let (exact, exact_level) = draw(false)?;
+         let (coarse, coarse_level) = draw(true)?;
+         let shallower = SoftBlur::coarse(SIGMA).context("a wide blur has a coarse form")?;
+-        assert_eq!(exact_level, 0, "the full blur passes back up to the frame");
++        assert_eq!(
++            exact_level, 1,
++            "the last upsample runs in the backdrop draw"
++        );
+         assert_eq!(
+             coarse_level, shallower.levels,
+             "the coarse blur samples its deepest level"
