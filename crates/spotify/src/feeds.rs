@@ -80,6 +80,7 @@ pub(super) async fn landing(session: &Session) -> Result<Vec<Genre>> {
             let directory = directories.remove(&uri);
             cards.remove(&uri).or_else(|| {
                 Some(Genre {
+                    tint: None,
                     id: ItemId::provider(uri.strip_prefix("spotify:genre:")?),
                     name: directory?,
                     cover: None,
@@ -262,6 +263,7 @@ fn section_item((uri, target): (String, Option<String>)) -> Option<String> {
 fn genre_card(uri: &str, data: SearchGenreMetadata) -> Option<Genre> {
     let id = uri.strip_prefix("spotify:genre:")?;
     (!data.name.trim().is_empty()).then(|| Genre {
+        tint: None,
         id: ItemId::provider(id),
         name: data.name,
         cover: wire::playlist_image(&data.image_url),

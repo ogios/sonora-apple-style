@@ -32,6 +32,11 @@ The binary embeds:
 - ListenBrainz mark — CC BY-SA 4.0 by the MetaBrainz Foundation, `assets/icons/common/LICENSE`
 - Libre.fm, Maloja and teal.fm marks — redrawn from each project's own logo, `assets/icons/common/LICENSE`
 
+Parts of `crates/netease` (the request encryption, the NetEase endpoints and
+their response shapes) are ported from the NetEase channel of Mineral
+<https://github.com/10knamesmore/Mineral>, MIT License, Copyright (c) 2025 wanger. The MIT
+License text is the one in the MIT section below.
+
 Several dependencies are covered by the Mozilla Public License 2.0 — notably the
 Symphonia decoders, `option-ext` and `priority-queue`. Symphonia is built from
 <https://github.com/sonorahq/Symphonia>, whose FLAC decoder is modified to read

@@ -648,6 +648,7 @@ fn channel(item: &Value) -> Option<Genre> {
         )
     });
     Some(Genre {
+        tint: None,
         id: ItemId::provider(path),
         name: escape::unescape(name).into_owned(),
         cover,

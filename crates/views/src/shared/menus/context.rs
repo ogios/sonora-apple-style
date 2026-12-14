@@ -116,6 +116,44 @@ pub(crate) struct ItemMenu {
 }
 
 impl ItemMenu {
+    /// Episodes can be queued without adding them to the song library.
+    pub fn for_episodes(&self, tracks: &[Track], cx: &App) -> Menu {
+        let queued: Vec<_> = tracks
+            .iter()
+            .filter(|track| track.playable)
+            .cloned()
+            .collect();
+        let count = queued.len();
+        let next = queue_item(
+            "play-next",
+            t!("menu-play-next", count = count.max(1)),
+            "icons/list-start.svg",
+            &queued,
+            QueuePlacement::Next,
+            cx,
+        );
+        let queue = queue_item(
+            "add-to-queue",
+            t!("menu-add-to-queue", count = count.max(1)),
+            "icons/list-plus.svg",
+            &queued,
+            QueuePlacement::End,
+            cx,
+        );
+        let last = queue_item(
+            "play-last",
+            t!("menu-play-last", count = count.max(1)),
+            "icons/list-end.svg",
+            &queued,
+            QueuePlacement::Last,
+            cx,
+        );
+        Menu::new("episode-context-menu")
+            .item(next)
+            .item(queue)
+            .item(last)
+    }
+
     pub fn new(playlist_scrollbar: Entity<Scrollbar>, cx: &mut App) -> Self {
         Self {
             playlist_submenu: SubmenuState::default(),

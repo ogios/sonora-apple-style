@@ -1,0 +1,29 @@
+[package]
+name = "netease"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+cbc.workspace = true
+engine.workspace = true
+fastrand.workspace = true
+flate2.workspace = true
+futures.workspace = true
+log.workspace = true
+jiff.workspace = true
+music.workspace = true
+num-bigint.workspace = true
+reqwest.workspace = true
+rodio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sound.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

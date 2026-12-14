@@ -2353,6 +2353,7 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
 fn source_genre(source: SourceGenre) -> Genre {
     let name = source.name;
     Genre {
+        tint: None,
         id: ItemId::provider(name.clone()),
         name,
         cover: None,

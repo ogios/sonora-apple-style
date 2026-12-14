@@ -403,5 +403,10 @@ fn card(item: &Value) -> Option<Genre> {
         id: ItemId::provider(button.str_at(&["clickCommand", "browseEndpoint", "params"])?),
         name: button.run_text(&["buttonText"])?,
         cover: None,
+        // YouTube Music marks each mood and genre button with a stripe of colour, as ARGB.
+        tint: button
+            .pointer("/solid/leftStripeColor")
+            .and_then(Value::as_u64)
+            .map(|argb| (argb & 0xff_ff_ff) as u32),
     })
 }

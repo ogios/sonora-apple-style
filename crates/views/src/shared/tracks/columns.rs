@@ -43,7 +43,7 @@ const TITLE: ColumnSpec<TrackField> = ColumnSpec {
     ..COLUMN
 };
 
-/// The artists of a track, off until the listener turns the column on. While it is off, or once a
+/// The artists of a track. While the column is hidden, or once a
 /// narrow table has no room for it, the artists draw under the title. Compact rows have no room
 /// there, so they show the column until the listener hides it.
 const ARTISTS: ColumnSpec<TrackField> = ColumnSpec {
@@ -53,7 +53,7 @@ const ARTISTS: ColumnSpec<TrackField> = ColumnSpec {
     width: Width::Fill(0.212),
     rank: HANDY,
     folds: true,
-    optional: true,
+    optional: false,
     ..COLUMN
 };
 
@@ -244,3 +244,17 @@ pub(crate) fn album_columns(playcounts: bool) -> &'static [ColumnSpec<TrackField
         false => ALBUM_COLUMNS_LEAN,
     }
 }
+
+const PUBLISHED: Pixels = px(184.);
+/// Episode dates are publication times rather than library addition times.
+pub(crate) const EPISODE_COLUMNS: &[ColumnSpec<TrackField>] = &[
+    INDEX,
+    COVER,
+    TITLE,
+    ColumnSpec {
+        header: "column-published",
+        width: Width::Fixed(PUBLISHED),
+        ..ADDED_AT
+    },
+    ALBUM_DURATION,
+];

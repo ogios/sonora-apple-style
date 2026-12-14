@@ -37,6 +37,7 @@ pub enum Item {
     /// The page of what the provider's editors picked as new.
     Picks,
     Releases,
+    Podcasts,
     History,
     Settings,
     Songs,
@@ -119,11 +120,12 @@ impl Slot {
 }
 
 impl Item {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Home,
         Self::Search,
         Self::Picks,
         Self::Releases,
+        Self::Podcasts,
         Self::History,
         Self::Settings,
         Self::Songs,
@@ -153,6 +155,7 @@ impl Item {
             Self::Search => "search",
             Self::Picks => "new",
             Self::Releases => "releases",
+            Self::Podcasts => "podcasts",
             Self::History => "history",
             Self::Settings => "settings",
             Self::Songs => "songs",
@@ -206,7 +209,7 @@ impl Default for Panels {
             slots: [
                 vec![Back, Forward, Refresh],
                 Vec::new(),
-                vec![Home, Search, History],
+                vec![Home, Search, History, Podcasts],
                 vec![Songs, Albums, Artists, Playlists, Radio],
                 vec![Sessions, Comments, Lyrics, Queue],
             ],

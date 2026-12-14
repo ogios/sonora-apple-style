@@ -1,3 +1,7 @@
+[env]
+# Avoid mixing system AWS-LC bindings with OpenSSL on Arch.
+AWS_LC_SYS_USE_SYSTEM = "0"
+
 [alias]
 prof = "run --release --package sonora --features profiler"
 prober = "run --package probe --example lyrics-prober --"

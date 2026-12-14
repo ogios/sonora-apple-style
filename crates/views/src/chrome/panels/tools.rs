@@ -72,6 +72,7 @@ pub(crate) fn tool(item: Item) -> &'static dyn Tool {
         Item::Picks => &Picks,
         Item::Releases => &Releases,
         Item::History => &History,
+        Item::Podcasts => &Podcasts,
         Item::Settings => &Settings,
         Item::Songs => &Library(LibraryTab::Songs),
         Item::Albums => &Library(LibraryTab::Albums),
@@ -169,6 +170,26 @@ impl Tool for Releases {
 
     fn present(&self, _window: &Window, cx: &App) -> bool {
         entry_offered(NavEntry::Releases, cx)
+    }
+}
+
+struct Podcasts;
+impl Tool for Podcasts {
+    fn label(&self) -> &'static str {
+        "nav-podcasts"
+    }
+    fn icon(&self) -> &'static str {
+        "icons/radio.svg"
+    }
+    fn route(&self) -> Option<Destination> {
+        Some(Destination::Podcasts)
+    }
+    fn present(&self, _window: &Window, cx: &App) -> bool {
+        let session = Sonora::global(cx).session.read(cx);
+        session.authenticated()
+            && session
+                .features_of(state::Shelf::Streaming)
+                .has::<dyn music::features::Podcasts>()
     }
 }
 

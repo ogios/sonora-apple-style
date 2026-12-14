@@ -36,8 +36,8 @@ use crate::shared::blend::{Joined, Reach};
 use crate::shared::pins::{Pinned as _, origin_tag};
 
 pub(crate) use columns::{
-    HISTORY_COLUMNS, LIBRARY_COLUMNS, SONGS_COLUMNS, STATION_COLUMNS, TrackField, album_columns,
-    artist_columns, playlist_columns,
+    EPISODE_COLUMNS, HISTORY_COLUMNS, LIBRARY_COLUMNS, SONGS_COLUMNS, STATION_COLUMNS, TrackField,
+    album_columns, artist_columns, playlist_columns,
 };
 pub(crate) use sieve::TrackSieve;
 pub(crate) use sort::initial;
@@ -290,6 +290,7 @@ fn forget(
 type Whence = Rc<dyn Fn(&App) -> Option<Origin>>;
 
 pub(crate) struct TrackSource {
+    episodes: bool,
     columns: &'static [ColumnSpec<TrackField>],
     whence: Option<Whence>,
     provider: Rc<dyn Tracks>,
@@ -390,6 +391,7 @@ impl TrackSource {
         Self {
             columns,
             whence: None,
+            episodes: false,
             provider: Rc::new(provider),
             playback,
             is_liked: None,
@@ -440,6 +442,11 @@ impl TrackSource {
         extent
     }
 
+    /// Restrict episode menus to queue actions.
+    pub(crate) fn episodes(mut self) -> Self {
+        self.episodes = true;
+        self
+    }
     // resolved when play starts
     pub(crate) fn from(mut self, whence: impl Fn(&App) -> Option<Origin> + 'static) -> Self {
         self.whence = Some(Rc::new(whence));
@@ -1210,6 +1217,9 @@ impl TableSource for TrackSource {
         let tracks: Vec<Track> = rows.iter().filter_map(|&row| self.at(row, cx)).collect();
         if tracks.is_empty() {
             return None;
+        }
+        if self.episodes {
+            return Some(self.menu.for_episodes(&tracks, cx));
         }
         let columns = match Sonora::global(cx).settings.read(cx).adaptive_menu() {
             true => TrackColumns {

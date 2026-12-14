@@ -1375,6 +1375,7 @@ impl MusicApi for PlexClient {
             .directory
             .into_iter()
             .map(|genre| Genre {
+                tint: None,
                 id: ItemId::provider(genre.key),
                 name: genre.title,
                 cover: None,

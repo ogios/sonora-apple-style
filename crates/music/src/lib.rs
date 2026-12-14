@@ -46,14 +46,14 @@ pub use features::{Feature, Features};
 pub use models::SearchPart;
 pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    Comment, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Engagement, Fan, Fans,
-    Featured, Filed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
+    Comment, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Engagement, EpisodePage,
+    Fan, Fans, Featured, Filed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
     ImportedPlaylist, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine, LyricsQuery,
     LyricsSubmitter, LyricsWord, Meta, Mixed, OutlineEntry, PinOutcome, PinTarget, PinTargetKind,
-    Playlist, PlaylistDetail, PlaylistFolder, Plays, RadioStation, ReleaseType, RomanizedText,
-    SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment, StationDraft, Track, TrackKey,
-    TrackMeta, TrackNotes, TrackTags, UpcomingRelease, UserDetail, UserProfile, Voice,
-    WritingSystem, share_text,
+    Playlist, PlaylistDetail, PlaylistFolder, Plays, Podcast, PodcastLibraryPage, PodcastScope,
+    RadioStation, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink,
+    SkipSegment, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags, UpcomingRelease,
+    UserDetail, UserProfile, Voice, WritingSystem, share_text,
 };
 pub use redact::redact;
 pub use smart::{

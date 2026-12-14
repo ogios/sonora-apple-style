@@ -2644,6 +2644,7 @@ impl MusicApi for AppleClient {
                     id: ItemId::provider(row.id.as_str()?),
                     name: wire::text(&attributes.name)?,
                     cover: None,
+                    tint: None,
                 })
             })
             .await?;

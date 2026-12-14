@@ -48,7 +48,8 @@ use crate::shells::Shell;
 use crate::shells::workspace::Workspace;
 use crate::{
     Adaptive, ArtistView, DetailView, EqualizerView, FolderView, FullscreenView, GenreView,
-    HistoryView, HomeView, LibraryView, LoginView, ReleasesView, SettingsView, SongView, UserView,
+    HistoryView, HomeView, LibraryView, LoginView, PodcastView, PodcastsView, ReleasesView,
+    SettingsView, SongView, UserView,
 };
 
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
@@ -62,6 +63,8 @@ const TOAST_LAYER: usize = 1;
 
 struct Screens {
     home: Entity<HomeView>,
+    podcasts: Option<Entity<PodcastsView>>,
+    podcast: Option<Entity<PodcastView>>,
     history: Entity<HistoryView>,
     releases: Entity<ReleasesView>,
     customize: Entity<CustomizeView>,
@@ -258,6 +261,8 @@ impl Root {
     ) -> Self {
         cx.observe(&session, |this, session, cx| {
             if matches!(session.read(cx).state(), SessionState::SignedOut) {
+                this.screens.podcasts = None;
+                this.screens.podcast = None;
                 this.navigation_transition = None;
                 this.shell_entrance = None;
                 this.shell_zoom = None;
@@ -277,6 +282,22 @@ impl Root {
         })
         .detach();
 
+        cx.subscribe(&session, |_, session, event, cx| {
+            if matches!(event, state::SessionEvent::SignedIn)
+                && matches!(
+                    router::trail(cx).read(cx).current(),
+                    Destination::Podcasts | Destination::Podcast(_)
+                )
+                && (!session.read(cx).authenticated()
+                    || !session
+                        .read(cx)
+                        .features_of(state::Shelf::Streaming)
+                        .has::<dyn music::features::Podcasts>())
+            {
+                navigate(Destination::Home, cx);
+            }
+        })
+        .detach();
         let login = cx.new(|cx| LoginView::new(session.clone(), cx));
 
         let navigation = router::trail(cx);
@@ -384,6 +405,10 @@ impl Root {
                 .history
                 .clone()
                 .update(cx, |history, cx| history.refresh(cx));
+            Sonora::global(cx)
+                .library
+                .clone()
+                .update(cx, |library, cx| library.refresh_if_due(cx));
             ui::refresh_primary_paste(cx);
             let settings = Sonora::global(cx).settings.clone();
             let (stillness, pace) = {
@@ -459,6 +484,8 @@ impl Root {
             os_entered: false,
             parted: None,
             screens: Screens {
+                podcasts: None,
+                podcast: None,
                 home,
                 history,
                 releases,
@@ -823,6 +850,14 @@ impl Root {
                 let home = self.screens.home.clone();
                 Box::new(move |cx| home.read(cx).is_loading(cx))
             }
+            Destination::Podcasts => {
+                let view = self.screens.podcasts.clone()?;
+                Box::new(move |cx| view.read(cx).is_loading(cx))
+            }
+            Destination::Podcast(_) => {
+                let view = self.screens.podcast.clone()?;
+                Box::new(move |cx| view.read(cx).is_loading(cx))
+            }
             Destination::History => {
                 let history = Sonora::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
@@ -883,6 +918,16 @@ impl Root {
         let library = Sonora::global(cx).library.clone();
         match destination {
             Destination::Home => self.screens.home.update(cx, |home, cx| home.refresh(cx)),
+            Destination::Podcasts => {
+                if let Some(view) = self.screens.podcasts.clone() {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                }
+            }
+            Destination::Podcast(_) => {
+                if let Some(view) = self.screens.podcast.clone() {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                }
+            }
             Destination::History => {
                 let history = Sonora::global(cx).history.clone();
                 history.update(cx, |history, cx| history.reload(cx));
@@ -1176,6 +1221,26 @@ impl Root {
         let content: AnyView = match destination {
             Destination::Fullscreen => return,
             Destination::Home => self.screens.home.clone().into(),
+            Destination::Podcasts => {
+                let view = self
+                    .screens
+                    .podcasts
+                    .get_or_insert_with(|| cx.new(PodcastsView::new))
+                    .clone();
+                view.update(cx, |view, cx| view.open(cx));
+                toolbar = Some(view.read(cx).toolbar());
+                view.into()
+            }
+            Destination::Podcast(id) => {
+                let view = self
+                    .screens
+                    .podcast
+                    .get_or_insert_with(|| cx.new(|cx| PodcastView::new(self.playback.clone(), cx)))
+                    .clone();
+                view.update(cx, |view, cx| view.open(&id, cx));
+                toolbar = Some(view.read(cx).toolbar());
+                view.into()
+            }
             Destination::History => {
                 let history = self.screens.history.clone();
                 history.update(cx, |history, cx| history.refresh(cx));

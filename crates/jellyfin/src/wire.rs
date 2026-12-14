@@ -424,6 +424,7 @@ impl Covers {
 
     pub fn genre(&self, item: Item) -> Genre {
         Genre {
+            tint: None,
             cover: self.of(&item, COVER),
             id: ItemId::provider(item.id),
             name: item.name.unwrap_or_default(),

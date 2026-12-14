@@ -146,6 +146,7 @@ fn main() -> ExitCode {
         );
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
             Arc::new(youtube::YouTubeProvider::new()),
+            Arc::new(netease::NetEaseProvider::new()),
             spotify.clone(),
             Arc::new(apple::AppleProvider::new()),
             Arc::new(tidal::TidalProvider::new()),

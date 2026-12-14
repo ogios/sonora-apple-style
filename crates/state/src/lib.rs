@@ -17,6 +17,8 @@ mod equalizer;
 mod folder;
 mod genre;
 mod history;
+mod podcasts;
+pub use podcasts::{PodcastDetail, Podcasts};
 mod home;
 mod library;
 mod links;

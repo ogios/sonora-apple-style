@@ -12,6 +12,7 @@ pub const FILE: &str = "credentials.json";
 const MOVED: &[(&str, &[&str])] = &[
     ("apple", &[FILE, "bearer.json"]),
     ("deezer", &[FILE]),
+    ("netease", &[FILE]),
     ("spotify", &[FILE, "device-id"]),
     ("subsonic", &[FILE]),
     ("tidal", &[FILE]),

@@ -412,6 +412,7 @@ pub fn artist_list(page: &Value) -> Vec<SavedArtist> {
 /// A genre out of `/genres`. Its id is the path Tidal lists the genre's music under.
 pub fn genre(value: &Value) -> Option<Genre> {
     Some(Genre {
+        tint: None,
         id: ItemId::provider(text(value, "path")?),
         name: text(value, "name")?.to_owned(),
         cover: text(value, "image").map(|uuid| {
@@ -525,6 +526,7 @@ fn page_link(item: &Value) -> Option<Genre> {
         return None;
     }
     Some(Genre {
+        tint: None,
         id: ItemId::provider(path),
         name: text(item, "title")?.to_owned(),
         cover: None,

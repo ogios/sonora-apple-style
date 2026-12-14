@@ -4697,6 +4697,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "netease"
+version = "0.53.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "cbc",
+ "engine",
+ "fastrand",
+ "flate2",
+ "futures",
+ "jiff 1.1.1",
+ "log",
+ "music",
+ "num-bigint 0.5.1",
+ "reqwest 0.13.5",
+ "rodio",
+ "serde",
+ "serde_json",
+ "sound",
+ "tokio",
+]
+
+[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7345,6 +7370,7 @@ dependencies = [
  "log",
  "lyric-sources",
  "music",
+ "netease",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",

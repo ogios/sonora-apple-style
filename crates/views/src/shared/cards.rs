@@ -264,6 +264,9 @@ pub(crate) fn genre_card(id: impl Into<ElementId>, genre: &Genre) -> Card {
 
     Card::new(id, SharedString::from(genre.name.clone()))
         .cover(genre.cover.clone())
+        .when_some(genre.tint, |card, rgb| {
+            card.border_l_2().border_color(gpui::rgb(rgb))
+        })
         .fallback("icons/music.svg")
         .weight(FontWeight::SEMIBOLD)
         .press(move |_, _, cx| navigate(Destination::Genre(opened.clone()), cx))

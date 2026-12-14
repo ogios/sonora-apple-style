@@ -539,3 +539,22 @@ impl Feature for AccountPages {}
 impl Feature for BannerShape {}
 impl Feature for TrackOpensDetails {}
 impl Feature for ArtistBios {}
+
+/// How often a signed-in account should refresh its library.
+pub struct LibraryRefresh(pub Duration);
+impl Feature for LibraryRefresh {}
+/// Account podcast collections and paged episodes.
+#[async_trait]
+pub trait Podcasts: Send + Sync {
+    async fn podcast_library(
+        &self,
+        scope: crate::PodcastScope,
+        offset: usize,
+    ) -> Result<crate::PodcastLibraryPage>;
+
+    async fn podcast(&self, podcast_id: &str) -> Result<crate::Podcast>;
+
+    async fn podcast_episodes(&self, podcast_id: &str, offset: usize)
+    -> Result<crate::EpisodePage>;
+}
+impl Feature for dyn Podcasts {}

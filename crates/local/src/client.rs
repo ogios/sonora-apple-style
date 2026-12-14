@@ -828,6 +828,7 @@ impl MusicApi for LocalClient {
         for track in &scanned.tracks {
             for tag in &track.meta.tags {
                 let genre = genres.entry(tag.to_lowercase()).or_insert_with(|| Genre {
+                    tint: None,
                     id: ItemId::local(format!("{LOCAL_GENRE_PREFIX}{}", tag.to_lowercase())),
                     name: tag.clone(),
                     cover: None,

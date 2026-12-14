@@ -8,6 +8,7 @@ use ui::ActiveTheme as _;
 const SPOTIFY: u32 = 0x1ed760;
 const YOUTUBE: u32 = 0xff0033;
 const DEEZER: u32 = 0xa238ff;
+const NETEASE: u32 = 0xd43c33;
 const APPLE: u32 = 0xfa2d48;
 const SUBSONIC: u32 = 0xffa31a;
 const JELLYFIN: u32 = 0x00a4dc;
@@ -29,6 +30,7 @@ pub(crate) enum ProviderMark {
     Subsonic,
     Plex,
     Deezer,
+    NetEase,
     Apple,
     Tidal,
     Jellyfin,
@@ -57,6 +59,7 @@ impl ProviderMark {
             "subsonic" => Self::Subsonic,
             "plex" => Self::Plex,
             "deezer" => Self::Deezer,
+            "netease" => Self::NetEase,
             "apple" => Self::Apple,
             "tidal" => Self::Tidal,
             "jellyfin" => Self::Jellyfin,
@@ -72,6 +75,7 @@ impl ProviderMark {
             Self::Subsonic => "icons/subsonic.svg",
             Self::Plex => "icons/plex.svg",
             Self::Deezer => "icons/deezer.svg",
+            Self::NetEase => "icons/neteasecloudmusic.svg",
             Self::Apple => "icons/applemusic.svg",
             Self::Tidal => "icons/tidal.svg",
             Self::Jellyfin => "icons/jellyfin.svg",
@@ -87,6 +91,7 @@ impl ProviderMark {
             Self::Spotify => rgb(SPOTIFY).into(),
             Self::YouTube => rgb(YOUTUBE).into(),
             Self::Deezer => rgb(DEEZER).into(),
+            Self::NetEase => rgb(NETEASE).into(),
             Self::Apple => rgb(APPLE).into(),
             Self::Subsonic => rgb(SUBSONIC).into(),
             Self::Jellyfin => rgb(JELLYFIN).into(),

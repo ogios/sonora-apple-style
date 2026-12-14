@@ -1764,6 +1764,7 @@ pub struct Library {
     shelves: [Held; 2],
     session: Entity<Session>,
     io: Io,
+    auto_refresh: Option<Task<()>>,
     playlist_task: Option<Task<()>>,
     /// Reads the streaming playlists again after one changed elsewhere, without the rest of
     /// the shelf.
@@ -1828,6 +1829,20 @@ impl Library {
     ) -> Self {
         cx.subscribe(&session, |this, session, event, cx| match event {
             SessionEvent::SignedIn => {
+                this.auto_refresh = session
+                    .read(cx)
+                    .features_of(Shelf::Streaming)
+                    .get::<music::features::LibraryRefresh>()
+                    .map(|interval| {
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor().timer(interval.0).await;
+                                if this.update(cx, |this, cx| this.refresh_if_due(cx)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    });
                 this.epochs[Shelf::Streaming.slot()] += 1;
                 this.smart_opening += 1;
                 this.smart_editing = None;
@@ -1861,6 +1876,7 @@ impl Library {
                 this.load(Shelf::Streaming, cx);
             }
             SessionEvent::SignedOut => {
+                this.auto_refresh = None;
                 this.epochs[Shelf::Streaming.slot()] += 1;
                 this.smart_opening += 1;
                 this.smart_editing = None;
@@ -1927,6 +1943,7 @@ impl Library {
             ],
             session,
             io,
+            auto_refresh: None,
             playlist_task: None,
             relisting: None,
             pending_relist: None,
@@ -5247,6 +5264,29 @@ impl Library {
             })
             .collect();
         self.land(Shelf::Streaming, Landed::Playlists(Ok(playlists)), cx);
+    }
+
+    /// Timer and focus refreshes share a cooldown and yield to edits in flight.
+    pub fn refresh_if_due(&mut self, cx: &mut Context<Self>) {
+        const COOLDOWN: Duration = Duration::from_secs(30);
+        let session = self.session.read(cx);
+        let held = self.held(Shelf::Streaming);
+        if self.auto_refresh.is_none()
+            || !session.authenticated()
+            || !matches!(session.state(), SessionState::SignedIn(_))
+            || held.loading()
+            || held.started.is_some_and(|start| start.elapsed() < COOLDOWN)
+            || !self.pending.is_empty()
+            || !self.pending_albums.is_empty()
+            || !self.pending_artists.is_empty()
+            || !self.pending_library.is_empty()
+            || self.playlist_task.is_some()
+            || self.relisting.is_some()
+            || self.pin_task.is_some()
+        {
+            return;
+        }
+        self.refresh(Shelf::Streaming, cx);
     }
 
     /// Loads a shelf again from its provider. A shelf that is showing rows keeps them, each part

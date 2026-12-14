@@ -431,6 +431,7 @@ pub(crate) fn banner(user: &Value) -> Option<String> {
 pub(crate) fn genre(value: &Value) -> Option<Genre> {
     let chart = system_playlist(value)?;
     Some(Genre {
+        tint: None,
         id: chart.id,
         name: chart.name,
         cover: chart.cover,

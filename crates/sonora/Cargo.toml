@@ -25,6 +25,7 @@ gpui_platform.workspace = true
 i18n.workspace = true
 icons.workspace = true
 music = { workspace = true, features = ["widevine"] }
+netease.workspace = true
 apple.workspace = true
 deezer.workspace = true
 jellyfin.workspace = true

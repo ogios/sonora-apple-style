@@ -385,6 +385,8 @@ impl SettingsTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Home,
+    Podcasts,
+    Podcast(SharedString),
     History,
     /// The new releases of the followed artists, day by day.
     Releases,

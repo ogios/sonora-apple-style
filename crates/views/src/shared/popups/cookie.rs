@@ -62,6 +62,10 @@ const SOUNDCLOUD: Guide = Guide {
     note: "login-cookie-apple-note",
 };
 
+const NETEASE: Guide = Guide {
+    url: "https://music.163.com",
+    ..DEEZER
+};
 const DEEZER: Guide = Guide {
     url: "https://www.deezer.com",
     title: "login-cookie-named-title",
@@ -81,6 +85,7 @@ fn guide(slug: &str) -> &'static Guide {
     match slug {
         "apple" => &APPLE,
         "deezer" => &DEEZER,
+        "netease" => &NETEASE,
         "soundcloud" => &SOUNDCLOUD,
         _ => &YOUTUBE,
     }
@@ -90,6 +95,7 @@ fn guide(slug: &str) -> &'static Guide {
 /// YouTube's header flow needs neither, so it carries no entry here.
 fn named(slug: &str) -> Option<(&'static str, &'static str)> {
     match slug {
+        "netease" => Some(("music.163.com", "MUSIC_U")),
         "deezer" => Some(("www.deezer.com", "arl")),
         "apple" => Some(("music.apple.com", "media-user-token")),
         "soundcloud" => Some(("soundcloud.com", "oauth_token")),
