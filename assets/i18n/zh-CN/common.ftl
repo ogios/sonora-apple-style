@@ -246,3 +246,11 @@ nav-return-top = 返回顶部
 
 # power
 wake-reason = 正在播放音乐
+
+library-playlists-created = 我创建的
+library-playlists-saved = 我收藏的
+library-playlists-unknown = 归属未知
+library-no-unknown-playlists = 没有归属未知的歌单
+library-playlists-all = 全部
+library-no-created-playlists = 你还没有创建歌单
+library-no-saved-playlists = 你还没有收藏歌单

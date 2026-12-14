@@ -197,6 +197,7 @@ async fn session(client: TidalClient) -> Result<ProviderSession> {
         shape: Shape::Saved,
         authenticated: true,
         features: Features::default()
+            .fact(music::features::PlaylistOwnership)
             .fact(ArtistBios)
             .with::<dyn Radio>(api.clone())
             .with::<dyn CollectionRadio>(api.clone())

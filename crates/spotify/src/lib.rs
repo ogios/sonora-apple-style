@@ -77,6 +77,7 @@ impl SpotifyProvider {
         let marks = Arc::new(ai::Marks::new(session.clone()));
         let playback = Arc::new(Factory::new(session));
         let features = Features::default()
+            .fact(music::features::PlaylistOwnership)
             .fact(ArtistBios)
             .with::<dyn Radio>(client.clone())
             .with::<dyn CollectionRadio>(client.clone())

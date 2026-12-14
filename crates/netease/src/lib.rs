@@ -74,6 +74,7 @@ fn session(client: NetEaseClient) -> ProviderSession {
         shape: Shape::Saved,
         authenticated: true,
         features: Features::default()
+            .fact(music::features::PlaylistOwnership)
             .fact(Qualities(client::QUALITIES))
             .fact(LibraryRefresh(std::time::Duration::from_secs(300)))
             .with::<dyn Radio>(Arc::new(client.clone()))

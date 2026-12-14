@@ -540,6 +540,10 @@ impl Feature for BannerShape {}
 impl Feature for TrackOpensDetails {}
 impl Feature for ArtistBios {}
 
+/// The provider distinguishes playlists created by the account from saved ones.
+pub struct PlaylistOwnership;
+impl Feature for PlaylistOwnership {}
+
 /// How often a signed-in account should refresh its library.
 pub struct LibraryRefresh(pub Duration);
 impl Feature for LibraryRefresh {}

@@ -109,6 +109,7 @@ fn session(client: DeezerClient, profile: music::UserProfile) -> ProviderSession
         shape: Shape::Saved,
         authenticated: true,
         features: Features::default()
+            .fact(music::features::PlaylistOwnership)
             .with::<dyn Radio>(api.clone())
             .with::<dyn CollectionRadio>(api.clone())
             .with::<dyn PlaylistCovers>(api.clone())

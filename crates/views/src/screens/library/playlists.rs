@@ -82,10 +82,39 @@ const MODIFIED: ColumnSpec<PlaylistField> = ColumnSpec {
 pub(super) const COLUMNS: &[ColumnSpec<PlaylistField>] =
     &[INDEX, COVER, NAME, OWNER, MODIFIED, TRACK_COUNT];
 
+/// Which relationship to the signed-in account the playlist page shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlaylistScope {
+    Created,
+    Saved,
+    Unknown,
+    All,
+}
+
+impl PlaylistScope {
+    pub(super) const ALL: [(Self, &'static str); 4] = [
+        (Self::Created, "library-playlists-created"),
+        (Self::Saved, "library-playlists-saved"),
+        (Self::Unknown, "library-playlists-unknown"),
+        (Self::All, "library-playlists-all"),
+    ];
+
+    /// The empty-state caption for this part of the streaming library.
+    pub(super) fn vacancy(self) -> &'static str {
+        match self {
+            Self::Created => "library-no-created-playlists",
+            Self::Saved => "library-no-saved-playlists",
+            Self::Unknown => "library-no-unknown-playlists",
+            Self::All => "library-no-playlists",
+        }
+    }
+}
+
 pub(super) struct PlaylistSource {
     library: Entity<Library>,
     playback: Entity<Playback>,
     owned: bool,
+    pub(super) scope: PlaylistScope,
     /// The span of track counts the Tracks filter keeps, or every playlist while it is unset.
     tracks_span: Option<(f32, f32)>,
     /// Keep only playlists that were downloaded whole.
@@ -107,10 +136,38 @@ impl PlaylistSource {
             playback,
             menu,
             owned: false,
+            scope: PlaylistScope::Created,
             tracks_span: None,
             downloaded: false,
             reach: Reach::default(),
         }
+    }
+
+    /// A local-only view and providers without creator metadata keep the full list.
+    pub(super) fn separates_ownership(&self, cx: &App) -> bool {
+        self.reach.keeps_shelf(Shelf::Streaming)
+            && Sonora::global(cx)
+                .session
+                .read(cx)
+                .features_of(Shelf::Streaming)
+                .has::<music::features::PlaylistOwnership>()
+    }
+
+    pub(super) fn scope(&self, cx: &App) -> PlaylistScope {
+        match self.separates_ownership(cx) {
+            true => self.scope,
+            false => PlaylistScope::All,
+        }
+    }
+
+    pub(super) fn extra_filters(&self) -> bool {
+        self.tracks_span.is_some() || self.downloaded
+    }
+
+    pub(super) fn has_unknown(&self, cx: &App) -> bool {
+        self.playlists(cx)
+            .iter()
+            .any(|list| !list.id.is_local() && !list.owned && list.owner_id.is_empty())
     }
 
     /// Whether the page badges its local playlists, see `Reach::marks_local`.
@@ -155,8 +212,14 @@ impl PlaylistSource {
 
     /// Whether `playlist` stays on the page under the filters and the `query`.
     fn keeps(&self, playlist: &Playlist, query: &str, cx: &App) -> bool {
-        (!self.owned || playlist.owned)
-            && self.reach.keeps(&playlist.id)
+        (match self.scope(cx) {
+            PlaylistScope::Created => playlist.owned,
+            PlaylistScope::Saved => !playlist.owned && !playlist.owner_id.is_empty(),
+            PlaylistScope::Unknown => {
+                !playlist.owned && playlist.owner_id.is_empty() && !playlist.id.is_local()
+            }
+            PlaylistScope::All => !self.owned || playlist.owned,
+        }) && self.reach.keeps(&playlist.id)
             && self.tracks_span.is_none_or(|(low, high)| {
                 let count = playlist.track_count as f32;
                 playlist.track_count > 0 && count >= low - 0.5 && count <= high + 0.5
@@ -345,11 +408,13 @@ impl TableSource for PlaylistSource {
                 .clamped(),
             ));
         }
-        axes.push(Filter::Flag(FlagAxis {
-            key: "filter-owned",
-            label: t!("filter-owned"),
-            on: self.owned,
-        }));
+        if !self.separates_ownership(cx) {
+            axes.push(Filter::Flag(FlagAxis {
+                key: "filter-owned",
+                label: t!("filter-owned"),
+                on: self.owned,
+            }));
+        }
         // Offline mode already keeps the shelf to its downloads, so the filter would do nothing.
         let offered = self.downloaded || !Sonora::global(cx).downloads.read(cx).is_empty();
         if offered && !self.downloads_only(cx) {
@@ -381,6 +446,7 @@ impl TableSource for PlaylistSource {
                 true
             }
             FilterChange::Reset => {
+                self.scope = PlaylistScope::All;
                 self.owned = false;
                 self.tracks_span = None;
                 self.downloaded = false;
@@ -391,8 +457,12 @@ impl TableSource for PlaylistSource {
         }
     }
 
-    fn filtered(&self, _cx: &App) -> bool {
-        self.owned || self.tracks_span.is_some() || self.downloaded || self.reach.active()
+    fn filtered(&self, cx: &App) -> bool {
+        self.scope(cx) != PlaylistScope::All
+            || self.owned
+            || self.tracks_span.is_some()
+            || self.downloaded
+            || self.reach.active()
     }
 
     fn playing(&self, row: usize, cx: &App) -> bool {

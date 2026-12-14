@@ -296,3 +296,11 @@ nav-return-top = Back to top
 # power
 wake-reason = Music is playing
 autostart-reason = Open Sonora when you log in
+
+library-playlists-created = Created by me
+library-playlists-saved = Saved by me
+library-playlists-unknown = Unknown ownership
+library-no-unknown-playlists = No playlists with unknown ownership
+library-playlists-all = All
+library-no-created-playlists = You haven't created any playlists yet
+library-no-saved-playlists = You haven't saved any playlists yet

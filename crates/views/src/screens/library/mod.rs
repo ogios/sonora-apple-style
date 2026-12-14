@@ -45,7 +45,7 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use playlists::{PlaylistField, PlaylistSource};
+use playlists::{PlaylistField, PlaylistScope, PlaylistSource};
 
 impl From<LibraryTab> for Section {
     fn from(tab: LibraryTab) -> Self {
@@ -580,6 +580,13 @@ impl LibraryView {
         let table = self.table(self.section);
         if table.row_count(cx) > 0 {
             return None;
+        }
+        if self.section == Section::Playlists && self.query.is_empty() && !Network::offline(cx) {
+            let source = self.playlists.read(cx).delegate().source();
+            if source.scope(cx) != PlaylistScope::All && !source.extra_filters() {
+                let key = source.scope(cx).vacancy();
+                return Some(Vacancy::new(i18n::lookup(key, None)).spoken(key));
+            }
         }
         if table.filtering(cx) {
             return Some(Vacancy::new(t!("library-no-matches")).spoken("library-no-matches"));
@@ -1331,6 +1338,32 @@ impl Render for LibraryView {
             },
         };
 
+        let ownership_tabs = section == Section::Playlists
+            && self
+                .playlists
+                .read(cx)
+                .delegate()
+                .source()
+                .separates_ownership(cx);
+        let content = match ownership_tabs {
+            true => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .min_w_0()
+                        .px(inset)
+                        .pt(inset)
+                        .child(self.playlist_tabs(cx)),
+                )
+                .child(div().relative().flex_1().min_h_0().child(content))
+                .into_any_element(),
+            false => content,
+        };
+
         div()
             .relative()
             .size_full()
@@ -1372,6 +1405,54 @@ impl Searchable for LibraryView {
 }
 
 impl LibraryView {
+    /// Keeps playlist ownership visible without opening the filter menu.
+    fn playlist_tabs(&self, cx: &Context<Self>) -> AnyElement {
+        let source = self.playlists.read(cx).delegate().source();
+        let scope = source.scope(cx);
+        let unknown = source.has_unknown(cx);
+        ui::TabBar::new("library-playlist-tabs")
+            .max_w_full()
+            .items(
+                PlaylistScope::ALL
+                    .into_iter()
+                    .filter(|(choice, _)| {
+                        *choice != PlaylistScope::Unknown || unknown || scope == *choice
+                    })
+                    .map(|(choice, key)| {
+                        Button::new(key)
+                            .label(i18n::lookup(key, None))
+                            .ghost()
+                            .selected(scope == choice)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_playlist_scope(choice, cx);
+                            }))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Rebuilds both playlist layouts and clears selection and scroll from the previous scope.
+    fn set_playlist_scope(&mut self, scope: PlaylistScope, cx: &mut Context<Self>) {
+        if self.playlists.read(cx).delegate().source().scope == scope {
+            return;
+        }
+        self.playlists.update(cx, |table, cx| {
+            table.delegate_mut().source_mut().scope = scope;
+            table.delegate_mut().clear_selection();
+            table.rebuild(cx);
+        });
+        self.cards_dirty = true;
+        self.scrollbar
+            .read(cx)
+            .scroll()
+            .set_offset(Point::default());
+        self.card_scrollbar
+            .read(cx)
+            .scroll()
+            .set_offset(Point::default());
+        cx.notify();
+    }
+
     fn sorts(&self, cx: &App) -> Vec<SortAxis> {
         self.table(self.section).sortables(cx)
     }
