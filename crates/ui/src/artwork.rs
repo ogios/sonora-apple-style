@@ -887,16 +887,12 @@ impl ArtworkCache {
             .iter()
             .filter(|(_, used, _)| used.elapsed() > IDLE)
             .count();
-        let protected = ages.len().saturating_sub(KEEP_ITEMS);
         let budget = self.budget();
         let mut bytes = self.held.bytes;
         let mut stale = Vec::new();
 
         for (index, (resource, used, size)) in ages.iter().enumerate() {
-            if index >= protected || used.elapsed() <= GRACE {
-                break;
-            }
-            if bytes <= budget && used.elapsed() <= IDLE {
+            if !sweep_cover(held - index, bytes, budget, used.elapsed()) {
                 break;
             }
             stale.push(resource.clone());
@@ -935,6 +931,15 @@ impl ArtworkCache {
             self.soft.len()
         );
     }
+}
+
+/// Keep a small warm set after browsing, bounded by bytes as well as count.
+/// A redraw still rescues visible covers before their atlas tiles are freed.
+fn sweep_cover(left: usize, bytes: usize, budget: usize, age: Duration) -> bool {
+    if age > IDLE {
+        return left > KEEP_ITEMS || bytes > CACHE_BYTES;
+    }
+    age > GRACE && left > KEEP_ITEMS && bytes > budget
 }
 
 impl ImageCache for ArtworkCache {
@@ -1654,6 +1659,16 @@ pub fn marked(
 mod tests {
     use super::*;
     use image::{Delay, Rgba, codecs::gif::GifEncoder};
+
+    #[test]
+    fn idle_covers_cannot_pin_a_high_dpi_screenful() {
+        let screen = 3840 * 2160 * 4;
+        let old = IDLE + SWEEP;
+        assert!(!sweep_cover(8, screen, screen, GRACE + SWEEP));
+        assert!(sweep_cover(8, screen, screen, old));
+        assert!(!sweep_cover(4, CACHE_BYTES, screen, old));
+        assert!(sweep_cover(KEEP_ITEMS + 1, CACHE_BYTES, screen, old));
+    }
 
     /// A blur the cache gave up on in a clear, landing after a new one for the same cover
     /// started, neither stores its copy nor takes the new job's place.

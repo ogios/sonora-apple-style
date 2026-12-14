@@ -218,15 +218,20 @@ pub fn start<F: Fetch>(
     let name = fetch.name();
     let shelf = fetch.shelf().cloned();
     let offline = fetch.plays_offline();
-    let spawned = std::thread::Builder::new()
-        .name(format!("{name}-playback"))
-        .spawn(move || run(Arc::new(fetch), config, command_rx, events, engine_spectrum));
-    if let Err(error) = spawned {
-        log::error!("playback: cannot spawn the {name} engine thread: {error}");
-    }
+    let start: StartEngine = Box::new(move |config| {
+        let spawned = std::thread::Builder::new()
+            .name(format!("{name}-playback"))
+            .spawn(move || run(Arc::new(fetch), config, command_rx, events, engine_spectrum));
+        if let Err(error) = spawned {
+            log::error!("playback: cannot spawn the {name} engine thread: {error}");
+        }
+    });
     (
         Box::new(Handle {
-            commands,
+            commands: Commands {
+                tx: commands,
+                pending: Mutex::new(Some((config, start))),
+            },
             spectrum,
             shelf,
             offline,
@@ -313,8 +318,50 @@ enum Job<F: Fetch> {
     Normalise(bool),
 }
 
+/// Keep the provider and its channels, but no worker threads or output device,
+/// until the first request that actually needs the engine.
+type StartEngine = Box<dyn FnOnce(PlaybackConfig) + Send>;
+
+struct Commands {
+    tx: UnboundedSender<Command>,
+    pending: Mutex<Option<(PlaybackConfig, StartEngine)>>,
+}
+
+impl Commands {
+    /// Settings made before the first load replace the defaults rather than
+    /// queuing an unbounded history of volume and tuning changes.
+    fn send(&self, command: Command) -> Result<(), tokio::sync::mpsc::error::SendError<Command>> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((config, _)) = pending.as_mut() {
+            match command {
+                Command::Gain(gain) => {
+                    config.gain = gain;
+                    return Ok(());
+                }
+                Command::Retune(tuning) => {
+                    config.tuning = tuning;
+                    return Ok(());
+                }
+                Command::Stop
+                | Command::Play
+                | Command::Pause
+                | Command::Seek(_)
+                | Command::Unline => return Ok(()),
+                Command::Load { .. }
+                | Command::Preload { .. }
+                | Command::Download { .. }
+                | Command::Unseal { .. } => {}
+            }
+            if let Some((config, start)) = pending.take() {
+                start(config);
+            }
+        }
+        self.tx.send(command)
+    }
+}
+
 struct Handle {
-    commands: UnboundedSender<Command>,
+    commands: Commands,
     spectrum: Spectrum,
     /// Where the provider keeps tracks, which says what is downloaded without asking the
     /// engine thread.
@@ -1905,6 +1952,40 @@ mod tests {
             analyzer: Default::default(),
             vault: None,
         }
+    }
+
+    #[test]
+    fn settings_before_preload_do_not_open_an_output() {
+        let (tx, mut rx) = unbounded_channel();
+        let (started, mut first) = unbounded_channel();
+        let commands = Commands {
+            tx,
+            pending: Mutex::new(Some((
+                config(),
+                Box::new(move |config| {
+                    started.send((config.gain, config.tuning)).unwrap();
+                }),
+            ))),
+        };
+        let tuning = Tuning {
+            normalisation: true,
+            ..Default::default()
+        };
+        commands.send(Command::Gain(0.8)).unwrap();
+        commands.send(Command::Gain(0.4)).unwrap();
+        commands.send(Command::Retune(tuning)).unwrap();
+        commands.send(Command::Stop).unwrap();
+        assert!(first.is_empty() && rx.is_empty());
+        commands
+            .send(Command::Preload {
+                id: TrackId::from("one"),
+                segue: false,
+            })
+            .unwrap();
+        assert_eq!(first.try_recv().unwrap(), (0.4, tuning));
+        assert!(matches!(rx.try_recv(), Ok(Command::Preload { .. })));
+        commands.send(Command::Gain(0.9)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Command::Gain(0.9))));
     }
 
     /// Reads events until one matches `wanted`.
