@@ -375,6 +375,20 @@ impl Root {
         let workspace =
             cx.new(|cx| Workspace::new(playback.clone(), queue.clone(), library_view.clone(), cx));
         let fullscreen = cx.new(|cx| FullscreenView::new(playback.clone(), queue.clone(), cx));
+        let mut last_cover = None;
+        cx.observe(&playback, move |this: &mut Self, playback, cx| {
+            if matches!(this.view, RootView::Fullscreen) && ui::liquid(cx) {
+                let cover = playback
+                    .read(cx)
+                    .shown_track(cx)
+                    .and_then(|track| track.cover);
+                if cover != last_cover {
+                    last_cover = cover;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         let ambient = cx.new(Ambient::new);
 
         let title_bar = cx.new(TitleBar::new);
@@ -1943,6 +1957,17 @@ impl Render for Root {
             .when(ambient && !opening, |this| this.child(self.ambient.clone()))
             .children(leaving)
             .children(arriving)
+            .when(
+                matches!(self.view, RootView::Fullscreen) && ui::liquid(cx),
+                |this| {
+                    let cover = self.shells.fullscreen.read(cx).cover(cx);
+                    this.when_some(cover, |this, cover| {
+                        this.child(div().absolute().inset_0().opacity(1. - zooming).child(
+                            crate::shells::fullscreen::backdrop(Some(cover), ambient, window, cx),
+                        ))
+                    })
+                },
+            )
             // The sign-in screen fills the whole window, under the bar.
             .when(show_sign_in, |this| {
                 this.child(div().absolute().inset_0().child(self.login.clone()))

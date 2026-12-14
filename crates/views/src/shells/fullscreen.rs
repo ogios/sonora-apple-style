@@ -85,6 +85,18 @@ const DECK_LIFT: f32 = 2.;
 const PILL_GAP: f32 = 2.;
 /// How far above the bar along the bottom the pill floats below `Room::Wide`.
 const PILL_LIFT: f32 = 8.;
+/// Under Liquid Glass the blurred cover behind fullscreen reaches this many times the window's
+/// longer side, is blurred this far, and is shaded this much so text stays legible over it.
+const BACKDROP_REACH: f32 = 1.2;
+const BACKDROP_BLUR: f32 = 80.;
+const BACKDROP_SHADE: f32 = 0.35;
+/// How much of the blurred cover shows over the ambient field when that is on. The field's
+/// colours and drift read through the rest, so the ambient settings change what Liquid Glass
+/// stands on rather than hiding under an opaque cover.
+const BACKDROP_OVER_AMBIENT: f32 = 0.4;
+const LIQUID_SEEK_MAX: f32 = 600.;
+const LIQUID_SEEK_WEIGHT: f32 = 1.6;
+const LIQUID_TEXT: f32 = 1.2;
 const SEEK_MAX: f32 = 420.;
 const VISUALIZER_MIN: f32 = 160.;
 /// How tall the band under the controls is, as a share of the window. It carries the seek bar,
@@ -727,6 +739,7 @@ impl FullscreenView {
                     .child(
                         div().absolute().top(pad).left(pad).child(
                             Artwork::new(small)
+                                .transition("fullscreen-cover")
                                 .size(raster_side)
                                 .corner_radius(radius)
                                 .soft(waiting),
@@ -1115,7 +1128,10 @@ impl FullscreenView {
         let theme = *cx.theme();
         let muted = theme.muted_foreground;
         let empty = muted.opacity(0.3);
-        let text = theme.text(Text::Tiny);
+        let text = match ui::liquid(cx) {
+            true => theme.text(Text::Small) * LIQUID_TEXT,
+            false => theme.text(Text::Tiny),
+        };
         let playback = self.playback.read(cx);
         let streaming = playback.shown_listen_mode(cx).live();
         // a Session holding playback for a song this service lacks seeks nowhere either
@@ -1156,6 +1172,7 @@ impl FullscreenView {
             .child(
                 div().flex_1().min_w_0().child(
                     Scrubber::new(&self.seek, time.progress)
+                        .when(ui::liquid(cx), |bar| bar.thickness(LIQUID_SEEK_WEIGHT))
                         .name(t!("song-position"))
                         .value(clock(elapsed))
                         .colors(theme.progress_bar, empty, theme.foreground)
@@ -1589,7 +1606,7 @@ impl Shell for FullscreenView {
             border: false,
             sheet: false,
             content: None,
-            transparent: ambient::shown(cx),
+            transparent: ambient::shown(cx) || ui::liquid(cx),
         }
     }
 
@@ -1688,7 +1705,12 @@ impl Render for FullscreenView {
         // The controls fill the split column, so beside no panel they stop at the column's width
         // too and a panel coming or going never stretches them while they fly.
         let column = (viewport.width - rem * (PAGE_SIDE * 2. + ROW_GAP)) / 2.;
-        let deck = px(SEEK_MAX).min(column).max(Pixels::ZERO);
+        let deck = px(match ui::liquid(cx) {
+            true => LIQUID_SEEK_MAX,
+            false => SEEK_MAX,
+        })
+        .min(column)
+        .max(Pixels::ZERO);
         // The page ends as much nearer the window's bottom edge as the corner sits lower, so
         // the transport along the bottom stays level with the corner. Below `Room::Wide` it ends
         // where the bar along the bottom starts, and over the pill floating on it while the
@@ -2280,4 +2302,58 @@ fn clock_width(text: SharedString, size: Pixels, window: &Window) -> Pixels {
         .text_system()
         .shape_line(text, size, &[run], None)
         .width
+}
+
+/// Under Liquid Glass the cover itself, blown up past the window and blurred deep, is the
+/// background behind fullscreen, title bar included, and dissolves into the next one as the
+/// track changes.
+pub(crate) fn backdrop(
+    cover: Option<String>,
+    ambient: bool,
+    window: &mut Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let viewport = window.viewport_size();
+    let edge = viewport.width.max(viewport.height) * BACKDROP_REACH;
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex_none()
+                .when(ambient, |this| this.opacity(BACKDROP_OVER_AMBIENT))
+                .blur(px(BACKDROP_BLUR))
+                .child(
+                    Artwork::new(cover)
+                        .size(edge)
+                        .sampled_at(cx.theme().metrics.cover)
+                        .transition("fullscreen-backdrop"),
+                ),
+        )
+        // The ambient field comes shaded already, so over it the cover takes no shade of its
+        // own.
+        .when(!ambient, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(cx.theme().background.opacity(BACKDROP_SHADE)),
+            )
+        })
+        .into_any_element()
+}
+
+impl FullscreenView {
+    /// The cover of the track fullscreen shows, for the backdrop behind it.
+    pub(crate) fn cover(&self, cx: &App) -> Option<String> {
+        self.playback
+            .read(cx)
+            .shown_track(cx)
+            .and_then(|track| track.cover)
+            .map(|url| url.to_string())
+    }
 }

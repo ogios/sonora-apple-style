@@ -1348,6 +1348,7 @@ pub struct Artwork {
     fit: ObjectFit,
     /// The size the image is decoded for, when it differs from the size it is drawn at.
     sample: Option<Pixels>,
+    transition: Option<ElementId>,
     interactivity: Interactivity,
 }
 
@@ -1366,6 +1367,7 @@ impl Artwork {
             accent: false,
             fit: ObjectFit::Cover,
             sample: None,
+            transition: None,
             interactivity: Interactivity::new(),
         }
     }
@@ -1377,6 +1379,12 @@ impl Artwork {
 
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         self.interactivity.element_id = Some(id.into());
+        self
+    }
+
+    /// Keep the previous decoded picture in this slot until its replacement arrives.
+    pub fn transition(mut self, id: impl Into<ElementId>) -> Self {
+        self.transition = Some(id.into());
         self
     }
 
@@ -1459,6 +1467,14 @@ impl InteractiveElement for Artwork {
     }
 }
 
+/// Retain only the two frames needed by a now-playing cover during a track change.
+#[derive(Default)]
+struct CoverChange {
+    shown: Option<(Resource, Arc<RenderImage>)>,
+    previous: Option<Arc<RenderImage>>,
+    entrance: Option<crate::Entrance>,
+}
+
 impl RenderOnce for Artwork {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
@@ -1473,6 +1489,7 @@ impl RenderOnce for Artwork {
             overlay,
             fit,
             sample,
+            transition,
             interactivity,
         } = self;
         let theme = *cx.theme();
@@ -1515,6 +1532,66 @@ impl RenderOnce for Artwork {
                         PREFETCH_MISSED.set(true);
                     }
                     return div().w(size).h(tall).into_any_element();
+                }
+                if let Some(id) = transition
+                    && !soft
+                {
+                    let loaded =
+                        cache.update(cx, |cache, cx| cache.load_at(&resource, edge, window, cx));
+                    let moving = crate::motion::animates(cx);
+                    let state = window.use_keyed_state(id, cx, |_, _| CoverChange::default());
+                    let frame = state.update(cx, |state, _| {
+                        match loaded {
+                            Some(Ok(image)) => {
+                                if state
+                                    .shown
+                                    .as_ref()
+                                    .is_some_and(|(key, _)| key != &resource)
+                                {
+                                    state.previous = state.shown.take().map(|(_, image)| image);
+                                    state.entrance = Some(crate::Entrance::start());
+                                }
+                                state.shown = Some((resource.clone(), image));
+                            }
+                            Some(Err(_)) => *state = CoverChange::default(),
+                            None => {}
+                        }
+                        let shown = state.shown.as_ref()?.1.clone();
+                        if let Some(clock) = state.entrance
+                            && moving
+                            && clock.running()
+                        {
+                            window.request_animation_frame();
+                            return Some((shown, state.previous.clone(), 1. - clock.hidden()));
+                        }
+                        state.previous = None;
+                        state.entrance = None;
+                        Some((shown, None, 1.))
+                    });
+                    if let Some((shown, previous, opacity)) = frame {
+                        let picture = |image: Arc<RenderImage>| {
+                            img(image)
+                                .w(size)
+                                .h(tall)
+                                .object_fit(match fit {
+                                    ObjectFit::Contain => ObjectFit::Contain,
+                                    _ => ObjectFit::Cover,
+                                })
+                                .rounded(rounded)
+                        };
+                        return refined(
+                            div()
+                                .relative()
+                                .w(size)
+                                .h(tall)
+                                .when_some(previous, |this, image| {
+                                    this.child(picture(image).absolute().inset_0())
+                                })
+                                .child(picture(shown).opacity(opacity)),
+                            interactivity,
+                        )
+                        .into_any_element();
+                    }
                 }
                 // Drawn at once rather than after `img`'s loading delay, and under the cover,
                 // so a cover that lands mid-pulse simply covers it.

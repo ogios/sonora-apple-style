@@ -464,9 +464,11 @@ impl PlayerBar {
                 // while that one is in the air.
                 Flight::new(
                     "now-playing-cover",
-                    div()
-                        .when(away, |this| this.invisible())
-                        .child(Artwork::new(cover).size(artwork)),
+                    div().when(away, |this| this.invisible()).child(
+                        Artwork::new(cover)
+                            .size(artwork)
+                            .transition("now-playing-cover"),
+                    ),
                 )
                 .seen_as(COVER_FLIGHT)
                 // The island rides along with the sheet as a sidebar slides, and a cover that flew
