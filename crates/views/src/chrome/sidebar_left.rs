@@ -530,25 +530,7 @@ impl SidebarLeft {
                         }
                         navigate(Destination::Library(tab), cx);
                     }));
-                Some(
-                    div()
-                        .relative()
-                        .when(active, |this| {
-                            this.child(
-                                div().absolute().inset_0().child(
-                                    ui::Flight::new(
-                                        "sidebar-selection",
-                                        ui::liquid_pill(div().size_full(), cx),
-                                    )
-                                    .seen_as("sidebar-selection")
-                                    .lands_from("sidebar-selection")
-                                    .unscaled()
-                                    .follows(false),
-                                ),
-                            )
-                        })
-                        .child(row),
-                )
+                Some(panels::sidebar_link(row, active, cx))
             });
         div()
             .flex()

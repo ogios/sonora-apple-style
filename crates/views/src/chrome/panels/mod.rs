@@ -1096,7 +1096,36 @@ pub(crate) fn control(
     let button = lit(item, slot, face(item, slot, variant, id, cx), cx)
         .disabled(!tool.enabled(cx))
         .on_click(move |_, window, cx| tool.press(window, cx));
+    if slot.stacks() && matches!(variant, Variant::Full) && ui::liquid(cx) && tool.route().is_some()
+    {
+        return Some(sidebar_link(button, tool.on(cx) == Some(true), cx));
+    }
     Some(button.into_any_element())
+}
+
+/// Top-level and nested routes share one sliding selection, independent of panel toggles.
+pub(super) fn sidebar_link(button: Button, active: bool, cx: &App) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .when(active, |this| {
+            this.child(
+                div().absolute().inset_0().child(
+                    Flight::new("sidebar-selection", ui::liquid_pill(div().size_full(), cx))
+                        .seen_as("sidebar-selection")
+                        .lands_from("sidebar-selection")
+                        .recent()
+                        .unscaled(),
+                ),
+            )
+        })
+        .child(button.when(active, |button| {
+            button
+                .lit(false, cx.theme().sidebar_accent)
+                .backgroundless()
+        }))
+        .into_any_element()
 }
 
 /// Whether what `item` opens is on show, or `None` for an item that opens nothing to light it by.

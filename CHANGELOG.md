@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Browse created and saved playlists separately.
 - Float sidebars and playback controls with Liquid Glass.
 - Fade between covers behind the fullscreen player.
+- Slide the sidebar selection and fade clipped labels.
 - Reopen or remove recent queries on the search page.
 - Set separate frame limits for active and inactive windows.
 

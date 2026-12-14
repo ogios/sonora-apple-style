@@ -15,6 +15,8 @@ use gpui::{
 use crate::metrics::Text;
 use crate::theme::ActiveTheme as _;
 
+/// Maximum width of the soft edge on a clipped Liquid Glass label.
+const LABEL_FADE: Pixels = px(28.);
 const MARGIN: Pixels = px(8.);
 const OFFSET: Pixels = px(6.);
 /// How long the pointer rests on an element before a perched tooltip shows. Long enough that
@@ -66,6 +68,7 @@ pub struct ClippedText {
     id: ElementId,
     text: SharedString,
     styled: StyledText,
+    fade: bool,
     perch: Perch,
     quiet: bool,
     /// What the tooltip says in place of the text itself.
@@ -104,6 +107,7 @@ impl ClippedText {
         Self {
             id: id.into(),
             styled: StyledText::new(text.clone()),
+            fade: false,
             text,
             perch: Perch::Below,
             quiet: false,
@@ -160,7 +164,18 @@ impl Element for ClippedText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        self.styled.request_layout(None, inspector_id, window, cx)
+        self.fade = cx.theme().liquid
+            && matches!(
+                window.text_style().text_overflow,
+                Some(gpui::TextOverflow::Truncate(_))
+            );
+        let style = self.fade.then(|| gpui::TextStyleRefinement {
+            text_overflow: Some(gpui::TextOverflow::Truncate("".into())),
+            ..Default::default()
+        });
+        window.with_text_style(style, |window| {
+            self.styled.request_layout(None, inspector_id, window, cx)
+        })
     }
 
     fn prepaint(
@@ -211,8 +226,20 @@ impl Element for ClippedText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.styled
-            .paint(None, inspector_id, bounds, state, &mut (), window, cx);
+        let fade = self.fade && self.styled.layout().truncated();
+        let mut paint = |window: &mut Window| {
+            self.styled
+                .paint(None, inspector_id, bounds, state, &mut (), window, cx)
+        };
+        if fade {
+            let filter = gpui::LayerFilter {
+                fade_right: Some(LABEL_FADE.min(bounds.size.width / 2.)),
+                ..Default::default()
+            };
+            window.with_filter(bounds, filter, Pixels::ZERO, paint);
+        } else {
+            paint(window);
+        }
         let Some(tip) = tip.take() else {
             return;
         };
