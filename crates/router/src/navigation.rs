@@ -17,6 +17,7 @@ pub enum NavigationEvent {
 
 pub struct Navigation {
     trail: Vec<Destination>,
+    pruned: u64,
     at: usize,
     /// The settings destination last on show, which opening settings again returns to.
     last_settings: Option<Destination>,
@@ -28,9 +29,15 @@ impl Navigation {
     pub fn new(start: Destination) -> Self {
         Self {
             trail: vec![start],
+            pruned: 0,
             at: 0,
             last_settings: None,
         }
+    }
+
+    /// Number of visits discarded by eviction or a new branch of history.
+    pub fn pruned(&self) -> u64 {
+        self.pruned
     }
 
     pub fn current(&self) -> Destination {
@@ -51,13 +58,18 @@ impl Navigation {
         }
 
         let replacing = self.current() == Destination::Fullscreen;
+        self.pruned += (self.trail.len() - self.at - 1) as u64;
         self.trail.truncate(self.at + 1);
         match replacing {
-            true => self.trail[self.at] = destination,
+            true => {
+                self.pruned += 1;
+                self.trail[self.at] = destination;
+            }
             false => {
                 self.trail.push(destination);
                 if self.trail.len() > HISTORY_LIMIT {
                     self.trail.remove(0);
+                    self.pruned += 1;
                 }
                 self.at = self.trail.len() - 1;
             }
@@ -78,6 +90,7 @@ impl Navigation {
         if self.current() == destination {
             return;
         }
+        self.pruned += 1;
         self.trail[self.at] = destination;
         self.arrive(Direction::Forward, cx);
     }
