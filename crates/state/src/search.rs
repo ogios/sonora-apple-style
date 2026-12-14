@@ -119,6 +119,38 @@ struct Scored<T = Hit> {
     hit: T,
 }
 
+/// Buffers that hold the fields of one row trimmed and lowercased, reused from row to row so a
+/// search over the library does not allocate for every field it compares.
+#[derive(Default)]
+struct Folded {
+    fields: Vec<String>,
+}
+
+impl Folded {
+    /// Trims and lowercases each of `values` exactly as `str::to_lowercase` would, returning
+    /// them in the same order.
+    fn fold<'a>(&mut self, values: impl ExactSizeIterator<Item = &'a str>) -> &[String] {
+        let count = values.len();
+        if self.fields.len() < count {
+            self.fields.resize_with(count, String::new);
+        }
+        for (value, into) in values.zip(&mut self.fields) {
+            let value = value.trim();
+            into.clear();
+            if value.is_ascii() {
+                into.push_str(value);
+                into.make_ascii_lowercase();
+            } else if value.contains('Σ') {
+                // only a capital sigma lowercases by its place in a word
+                into.push_str(&value.to_lowercase());
+            } else {
+                into.extend(value.chars().flat_map(char::to_lowercase));
+            }
+        }
+        &self.fields[..count]
+    }
+}
+
 pub struct Search {
     query: String,
     served: Option<String>,
@@ -396,6 +428,7 @@ fn rank(
 }
 
 fn songs(library: &[Track], catalog: &[Track], query: &Query) -> Vec<Scored> {
+    let mut folded = Folded::default();
     let mut scored = Vec::new();
     let saved: HashSet<&str> = library
         .iter()
@@ -412,7 +445,7 @@ fn songs(library: &[Track], catalog: &[Track], query: &Query) -> Vec<Scored> {
             (ARTIST, track.artists.as_str()),
             (ALBUM, track.album.as_str()),
         ];
-        let Some(score) = favored(fit(&fields, query), rank).max(rank) else {
+        let Some(score) = favored(fit(&fields, query, &mut folded), rank).max(rank) else {
             continue;
         };
 
@@ -434,6 +467,7 @@ fn songs(library: &[Track], catalog: &[Track], query: &Query) -> Vec<Scored> {
 }
 
 fn albums_of(albums: &[Album], library: &[Track], catalog: &Catalog, query: &Query) -> Vec<Scored> {
+    let mut folded = Folded::default();
     let saved = albums.iter().map(|album| {
         (
             &album.id,
@@ -479,7 +513,8 @@ fn albums_of(albums: &[Album], library: &[Track], catalog: &Catalog, query: &Que
         saved.chain(found).chain(derived)
     {
         let fields = [(TITLE, name.as_str()), (ARTIST, artists.as_str())];
-        let Some(score) = favored(fit(&fields, query), rank).max(inherited(rank)) else {
+        let Some(score) = favored(fit(&fields, query, &mut folded), rank).max(inherited(rank))
+        else {
             continue;
         };
         if !seen.insert(id) {
@@ -504,6 +539,7 @@ fn albums_of(albums: &[Album], library: &[Track], catalog: &Catalog, query: &Que
 }
 
 fn playlists_of(playlists: &[Playlist], catalog: &[Playlist], query: &Query) -> Vec<Scored> {
+    let mut folded = Folded::default();
     let total = catalog.len();
     let saved = playlists.iter().map(|playlist| (playlist, None));
     let found = catalog
@@ -518,7 +554,8 @@ fn playlists_of(playlists: &[Playlist], catalog: &[Playlist], query: &Query) -> 
             (TITLE, playlist.name.as_str()),
             (ARTIST, playlist.owner.as_str()),
         ];
-        let Some(score) = favored(fit(&fields, query), rank).max(inherited(rank)) else {
+        let Some(score) = favored(fit(&fields, query, &mut folded), rank).max(inherited(rank))
+        else {
             continue;
         };
         if !seen.insert(&playlist.id) {
@@ -547,6 +584,7 @@ fn artists(
     portraits: &HashMap<String, String>,
     query: &Query,
 ) -> Vec<Scored> {
+    let mut folded = Folded::default();
     let mut tallies: Vec<(u32, u32, ArtistHit)> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -611,7 +649,9 @@ fn artists(
 
     for (track, rank) in sources(library, catalog) {
         for artist in &track.artist_refs {
-            let Some(score) = favored(named(&artist.name, query), rank).max(inherited(rank)) else {
+            let Some(score) =
+                favored(named(&artist.name, query, &mut folded), rank).max(inherited(rank))
+            else {
                 continue;
             };
             let mine = usize::from(rank.is_none());
@@ -620,7 +660,7 @@ fn artists(
     }
     for album in albums {
         for artist in &album.artist_refs {
-            let Some(score) = favored(named(&artist.name, query), None) else {
+            let Some(score) = favored(named(&artist.name, query, &mut folded), None) else {
                 continue;
             };
             record(artist, score, 0, 0);
@@ -673,19 +713,30 @@ fn favored(score: Option<u32>, rank: Option<u32>) -> Option<u32> {
 }
 
 fn order<T>(scored: &mut [Scored<T>]) {
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then(right.popularity.cmp(&left.popularity))
-    });
+    scored.sort_by(ahead);
 }
 
-fn capped<T>(mut scored: Vec<Scored<T>>) -> Vec<Scored<T>> {
-    // Stable sorting keeps source order for ties, including the boundary at LIMIT.
-    order(&mut scored);
-    scored.truncate(LIMIT);
-    scored
+/// Puts the higher score first, and the more popular of two equal scores.
+fn ahead<T>(left: &Scored<T>, right: &Scored<T>) -> std::cmp::Ordering {
+    right
+        .score
+        .cmp(&left.score)
+        .then(right.popularity.cmp(&left.popularity))
+}
+
+/// The best `LIMIT` of `scored` in `order`. It picks them out before sorting, so a query that
+/// fits most of the library does not sort all of it.
+fn capped<T>(scored: Vec<Scored<T>>) -> Vec<Scored<T>> {
+    let mut placed: Vec<(usize, Scored<T>)> = scored.into_iter().enumerate().collect();
+    let first = |(left_at, left): &(usize, Scored<T>), (right_at, right): &(usize, Scored<T>)| {
+        ahead(left, right).then(left_at.cmp(right_at))
+    };
+    if placed.len() > LIMIT {
+        placed.select_nth_unstable_by(LIMIT - 1, first);
+        placed.truncate(LIMIT);
+    }
+    placed.sort_unstable_by(first);
+    placed.into_iter().map(|(_, scored)| scored).collect()
 }
 
 /// The rows a search part answered with, or the rows it showed before when the request
@@ -702,31 +753,36 @@ fn salvaged<T>(found: Result<Vec<T>>, kept: Vec<T>, trouble: &mut Vec<String>) -
 }
 
 fn score(value: &str, term: &str) -> u32 {
+    if !value.contains(term) {
+        return 0;
+    }
     if value == term {
         return EXACT;
     }
     if value.starts_with(term) {
         return PREFIX;
     }
-    if value.split_whitespace().any(|word| word.starts_with(term)) {
-        return WORD;
-    }
-    match value.contains(term) {
-        true => INSIDE,
-        false => 0,
+    match value.split_whitespace().any(|word| word.starts_with(term)) {
+        true => WORD,
+        false => INSIDE,
     }
 }
 
-fn fit(fields: &[(u32, &str)], query: &Query) -> Option<u32> {
-    let fields: Vec<_> = fields
-        .iter()
-        .map(|(weight, value)| (*weight, value.trim().to_lowercase()))
-        .collect();
+fn fit(fields: &[(u32, &str)], query: &Query, folded: &mut Folded) -> Option<u32> {
     let ceiling = fields.iter().map(|(weight, _)| *weight).max()? * EXACT;
+    // every term has to fit, so a row the first one cannot is turned away before lowercasing
+    if !fields
+        .iter()
+        .any(|(_, value)| may_hold(value, &query.terms[0]))
+    {
+        return None;
+    }
+    let values = folded.fold(fields.iter().map(|(_, value)| *value));
     let best = |term: &str| {
         fields
             .iter()
-            .map(|(weight, value)| weight * score(value, term))
+            .zip(values)
+            .map(|((weight, _), value)| weight * score(value, term))
             .max()
             .unwrap_or(0)
     };
@@ -737,11 +793,36 @@ fn fit(fields: &[(u32, &str)], query: &Query) -> Option<u32> {
     })?;
     let mean = spread * 100 / (ceiling * query.terms.len() as u32);
 
-    Some(mean.max(best(&query.whole) * 100 / ceiling).min(100))
+    // a single term is the whole query, so it would score the same again
+    let whole = match query.terms.len() {
+        1 => 0,
+        _ => best(&query.whole) * 100 / ceiling,
+    };
+    Some(mean.max(whole).min(100))
 }
 
-fn named(value: &str, query: &Query) -> Option<u32> {
-    fit(&[(NAME, value)], query)
+/// Whether `value` lowercased could contain the lowercased `term`, told without lowercasing it.
+/// An ASCII term can only lie in the ASCII runs of the value, since outside ASCII only `İ` and the
+/// Kelvin sign lowercase to ASCII letters. A term with other letters never lies in an ASCII value.
+fn may_hold(value: &str, term: &str) -> bool {
+    match (term.is_ascii(), value.is_ascii()) {
+        (true, true) => holds_ascii(value, term),
+        (true, false) => value.contains(['\u{130}', '\u{212A}']) || holds_ascii(value, term),
+        (false, true) => false,
+        (false, false) => true,
+    }
+}
+
+/// Whether `value` contains the ASCII `term`, ignoring ASCII case.
+fn holds_ascii(value: &str, term: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(term.len())
+        .any(|window| window.eq_ignore_ascii_case(term.as_bytes()))
+}
+
+fn named(value: &str, query: &Query, folded: &mut Folded) -> Option<u32> {
+    fit(&[(NAME, value)], query, folded)
 }
 
 #[cfg(test)]

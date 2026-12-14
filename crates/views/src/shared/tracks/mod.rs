@@ -4,7 +4,6 @@ mod sort;
 
 use i18n::t;
 use std::cell::RefCell;
-use std::cmp::Ordering;
 use std::rc::Rc;
 use ui::{ActiveTheme as _, Filter, FilterChange, FlagAxis, RangeAxis, Unit};
 
@@ -18,8 +17,8 @@ use music::{SharedTrack, Track};
 use router::Destination;
 use state::{Detail, History, Library, Network, Origin, Playback, Progress, Shelf, Sonora};
 use ui::{
-    ArrowRing, Button, Cell, ColumnSpec, Menu, Pending, Pin, ROW_GROUP, Scrollbar, TableSource,
-    TableState,
+    ArrowRing, Button, Cell, ColumnSpec, Menu, Pending, Pin, ROW_GROUP, Scrollbar, Sort,
+    TableSource, TableState,
 };
 
 use crate::shared::cells;
@@ -816,8 +815,8 @@ impl TableSource for TrackSource {
         self.menu.reset(cx);
     }
 
-    fn compare(&self, field: TrackField, a: usize, b: usize, cx: &App) -> Ordering {
-        sort::compare(self.provider.tracks(cx), field, a, b)
+    fn sort(&self, field: TrackField, direction: Sort, rows: &mut [usize], cx: &App) {
+        sort::by_field(self.provider.tracks(cx), field, direction, rows);
     }
 
     fn group(&self, field: TrackField, row: usize, cx: &App) -> Option<SharedString> {

@@ -86,7 +86,8 @@ struct LoadedFont {
     instantiated_weight: CosmicWeight,
     /// empty when not variable
     wght_coords: SmallVec<[NormalizedCoord; 4]>,
-    /// resolved at load time so `layout_line` shares one chain across faces.
+    /// Only resolve the requested families when the primary misses a glyph.
+    pending_fallbacks: Option<(FontFallbacks, FontFeatures)>,
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
 }
@@ -373,6 +374,7 @@ impl CosmicTextSystemState {
 
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
         for &font_id in font_ids {
+            self.resolve_fallbacks(font_id);
             let Some(properties) = self.font_match_properties(font_id) else {
                 continue;
             };
@@ -457,20 +459,18 @@ impl CosmicTextSystemState {
         Ok(chain)
     }
 
-    /// The fallback chain built at `weight` during one `load_family` call, building it once.
-    fn fallback_chain_at(
-        &mut self,
-        chains: &mut SmallVec<[(CosmicWeight, Arc<[(FontId, SharedString)]>); 2]>,
-        fallbacks: Option<&FontFallbacks>,
-        features: &FontFeatures,
-        weight: CosmicWeight,
-    ) -> Result<Arc<[(FontId, SharedString)]>> {
-        if let Some((_, chain)) = chains.iter().find(|(built, _)| *built == weight) {
-            return Ok(Arc::clone(chain));
+    fn resolve_fallbacks(&mut self, id: FontId) {
+        let Some(face) = self.loaded_fonts.get_mut(id.0) else {
+            return;
+        };
+        let Some((fallbacks, features)) = face.pending_fallbacks.take() else {
+            return;
+        };
+        let weight = face.instantiated_weight;
+        match self.fallback_chain(Some(&fallbacks), &features, weight) {
+            Result::Ok(chain) => self.loaded_fonts[id.0].user_fallback_chain = chain,
+            Err(error) => log::warn!("font: cannot resolve fallbacks: {error:#}"),
         }
-        let chain = self.fallback_chain(fallbacks, features, weight)?;
-        chains.push((weight, Arc::clone(&chain)));
-        Ok(chain)
     }
 
     #[profiling::function]
@@ -488,11 +488,6 @@ impl CosmicTextSystemState {
             fallbacks.cloned(),
             weight,
         );
-
-        // A static face is shared by every requested weight, so its fallbacks follow the weight
-        // it draws at. Otherwise the weight that loaded the family last would set them for all.
-        let mut chains: SmallVec<[(CosmicWeight, Arc<[(FontId, SharedString)]>); 2]> =
-            SmallVec::new();
 
         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
         if let Some(system_fonts) = &mut self.system_fonts {
@@ -519,9 +514,6 @@ impl CosmicTextSystemState {
                 if !as_fallback && !self.loaded_fonts[font_id.0].primary {
                     continue;
                 }
-                let drawn = self.loaded_fonts[font_id.0].instantiated_weight;
-                self.loaded_fonts[font_id.0].user_fallback_chain =
-                    self.fallback_chain_at(&mut chains, fallbacks, features, drawn)?;
                 loaded_font_ids.push(font_id);
                 continue;
             }
@@ -582,16 +574,11 @@ impl CosmicTextSystemState {
                 .and_then(|static_key| self.loaded_font_ids_by_key.get(static_key))
                 .filter(|font_id| as_fallback || self.loaded_fonts[font_id.0].primary)
             {
-                let drawn = self.loaded_fonts[font_id.0].instantiated_weight;
-                self.loaded_fonts[font_id.0].user_fallback_chain =
-                    self.fallback_chain_at(&mut chains, fallbacks, features, drawn)?;
                 loaded_font_ids.push(font_id);
                 self.loaded_font_ids_by_key.insert(key, font_id);
                 continue;
             }
 
-            let user_fallback_chain =
-                self.fallback_chain_at(&mut chains, fallbacks, features, instantiated_weight)?;
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
@@ -601,7 +588,10 @@ impl CosmicTextSystemState {
                 primary,
                 instantiated_weight,
                 wght_coords,
-                user_fallback_chain,
+                pending_fallbacks: fallbacks
+                    .filter(|f| !f.fallback_list().is_empty())
+                    .map(|f| (f.clone(), features.clone())),
+                user_fallback_chain: Arc::from([]),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
             if let Some(static_key) = static_key {
@@ -789,6 +779,7 @@ impl CosmicTextSystemState {
             primary: false,
             instantiated_weight,
             wght_coords,
+            pending_fallbacks: None,
             user_fallback_chain: Arc::from(Vec::new()),
         });
 
@@ -890,6 +881,21 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
+        let mut start = 0;
+        for run in font_runs {
+            let end = start + run.len;
+            if self
+                .loaded_fonts
+                .get(run.font_id.0)
+                .is_some_and(|font| font.pending_fallbacks.is_some())
+                && text[start..end]
+                    .chars()
+                    .any(|ch| !charmap_covers(&self.loaded_fonts, run.font_id, ch))
+            {
+                self.resolve_fallbacks(run.font_id);
+            }
+            start = end;
+        }
         if let Some(system_fonts) = &mut self.system_fonts {
             let loaded_fonts = &self.loaded_fonts;
             system_fonts.cover(text, &mut self.font_system, |ch| {
@@ -1424,6 +1430,35 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn primary_text_leaves_fallbacks_cold_until_a_missing_glyph() -> Result<()> {
+        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+        let mut font = gpui::font("Lilex");
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec!["IBM Plex Sans".into()]));
+        let font_id = system.font_id(&font)?;
+        let draw = |text: &str| {
+            system.layout_line(
+                text,
+                gpui::px(14.),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                    letter_spacing: Default::default(),
+                }],
+            )
+        };
+        draw("test");
+        assert!(system.0.read().fallback_ids_by_family_cache.is_empty());
+        draw("歌词");
+        assert!(
+            !system.0.read().loaded_fonts[font_id.0]
+                .user_fallback_chain
+                .is_empty()
+        );
+        Ok(())
+    }
 
     #[test]
     fn all_font_names_tracks_available_families() -> Result<()> {

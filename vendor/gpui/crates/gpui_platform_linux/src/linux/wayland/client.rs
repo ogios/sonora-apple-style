@@ -835,6 +835,11 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        // No surface remains in the tray. The next window creates a fresh
+        // device; other live windows must keep sharing the current one.
+        if state.windows.is_empty() {
+            state.gpu_context.borrow_mut().take();
+        }
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {

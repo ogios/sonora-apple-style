@@ -2,6 +2,7 @@
 
 本目录跟踪 `https://github.com/sonorahq/sonora` 的 `main`，用于在保留网易云 provider、定制 GUI 和本地性能优化的前提下选择上游修复。
 
+- [0.53 性能移植记录](performance-053.md)：定制版基线、已选优化及手动回归场景。
 - [本次报告与移植待办](report.md)：当前代码证据、适用范围、依赖与建议验证场景。
 - [完整提交台账](commits.md)：279 个上游独有提交的分类及原始提交链接。
 - [机器可读检查点](checkpoint.json)：完整 SHA、父提交、变更路径、分类和 patch-id。

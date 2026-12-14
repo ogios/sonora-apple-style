@@ -240,7 +240,7 @@ impl<I: Source> Iterator for Chained<I> {
         self.probe.hear(place.channel, sample);
         if place.channel == 0 {
             self.equalizer.begin();
-            self.unscaled = self.tap.absolute();
+            self.unscaled = self.tap.begin();
             let requested = self.volume.get().max(0.0);
 
             if requested.to_bits() != self.target.to_bits() {

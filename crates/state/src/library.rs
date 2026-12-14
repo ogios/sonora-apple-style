@@ -2646,6 +2646,7 @@ impl Library {
             || !self.pending_albums.is_empty()
             || !self.pending_artists.is_empty()
             || !self.pending_library.is_empty()
+            || self.pin_task.is_some()
             || self.playlist_task.is_some()
         {
             return;

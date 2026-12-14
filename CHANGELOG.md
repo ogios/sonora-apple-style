@@ -122,6 +122,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Search large libraries and sort long playlists with less work.
+- Start audio workers on demand and release idle GPU memory.
+- Resize covers faster and stop analyzing hidden fullscreen visualizers.
+- Dragging the volume slider redraws only the active controls.
+
 - Scrolling reuses visible song rows, and the player and lyrics can redraw independently of the page.
 
 - The equalizer does less work between adjustments, and the fullscreen background stops

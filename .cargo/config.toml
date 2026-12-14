@@ -1,6 +1,11 @@
+[env]
+# Avoid mixing system AWS-LC bindings with OpenSSL's libcrypto on Arch.
+AWS_LC_SYS_USE_SYSTEM = "0"
+
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
 [alias]
+release-relr = "rustc --locked --release -p sonora --bin sonora -- -C link-arg=-Wl,-z,pack-relative-relocs"
 prof = "run --release --package sonora --features profiler"
 prober = "run --package music --example lyrics-prober --"

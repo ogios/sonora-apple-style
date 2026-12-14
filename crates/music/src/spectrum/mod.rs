@@ -2,9 +2,10 @@
 //! what reaches the device. `analyzer` reads the music on its way into the equalizer, finely
 //! enough to draw behind its response. `feed` carries a stage's samples to either.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex32;
@@ -35,6 +36,26 @@ const IDLE_POLL: Duration = Duration::from_millis(4);
 /// in a row, since paused the tap stays silent for hours. The ring holds far more audio.
 const QUIET_POLL: Duration = Duration::from_millis(50);
 const QUIET_AFTER: u32 = 250;
+/// How long an analyzer with nobody listening and every band at rest sleeps before it looks
+/// again. `listen` wakes it at once, so this only bounds how long a thread whose tap is gone
+/// lingers.
+const PARKED: Duration = Duration::from_secs(5);
+/// How long the ring stays empty before the bands start to fall. It is longer than a device's
+/// buffer, so the gaps between its pulls never count. A ring that empties after `HUSHED_FRAMES`
+/// of silence falls at once instead.
+const SILENT_AFTER: Duration = Duration::from_millis(250);
+/// The level under which a sample counts as silence. An equalizer rings out below it within a few
+/// milliseconds of a pause.
+const HUSH: f32 = 1e-4;
+/// How many silent frames in a row end a stretch of sound. A paused player sends silence until
+/// its stream stops, at least four device buffers of it, so an empty ring after this many is a
+/// pause rather than a gap between pulls.
+const HUSHED_FRAMES: usize = 256;
+/// How often a band falls by `DECAY` while nothing is heard. One window lasts about this long
+/// at 48 kHz, so a paused track falls as fast as silence would.
+const FALL_STEP: Duration = Duration::from_millis(43);
+/// The level under which a falling band is put down to zero.
+const FALLEN: f32 = 1e-3;
 
 /// The band levels of one channel, published by the analyzer thread and read by the UI.
 #[derive(Clone)]
@@ -69,6 +90,19 @@ pub struct Spectrum {
     right: Lane,
     /// Whether the taps hear the track before the user's volume rather than after it.
     absolute: Arc<AtomicBool>,
+    /// How many `Listening` guards are held. The taps send nothing while there are none.
+    listeners: Arc<AtomicUsize>,
+    /// The analyzer threads, which park while nobody listens and are woken by `listen`.
+    analyzers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+/// Keeps the taps feeding the analyzer while held. Dropping the last one stops them.
+pub struct Listening(Arc<AtomicUsize>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Spectrum {
@@ -77,7 +111,24 @@ impl Spectrum {
             left: Lane::new(),
             right: Lane::new(),
             absolute: Arc::new(AtomicBool::new(false)),
+            listeners: Arc::new(AtomicUsize::new(0)),
+            analyzers: Arc::default(),
         }
+    }
+
+    /// Has the taps feed the analyzer for as long as the returned guard is held. The first
+    /// listener wakes the analyzer threads, which rest while there is none.
+    pub fn listen(&self) -> Listening {
+        if self.listeners.fetch_add(1, Ordering::Relaxed) == 0 {
+            let analyzers = self
+                .analyzers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for analyzer in analyzers.iter() {
+                analyzer.thread().unpark();
+            }
+        }
+        Listening(self.listeners.clone())
     }
 
     /// Makes every tap on this spectrum hear the track before the user's volume, so the levels
@@ -114,12 +165,25 @@ impl Spectrum {
         let spawned = std::thread::Builder::new()
             .name("spectrum".to_owned())
             .spawn(move || analyze(listener, target));
-        if let Err(error) = spawned {
-            log::error!("spectrum: cannot spawn analyzer thread: {error}");
+        match spawned {
+            Ok(analyzer) => {
+                let mut analyzers = self
+                    .analyzers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                analyzers.retain(|analyzer| !analyzer.is_finished());
+                if self.listeners.load(Ordering::Relaxed) > 0 {
+                    analyzer.thread().unpark();
+                }
+                analyzers.push(analyzer);
+            }
+            Err(error) => log::error!("spectrum: cannot spawn analyzer thread: {error}"),
         }
         Tap {
             feed,
             absolute: self.absolute.clone(),
+            listeners: self.listeners.clone(),
+            on: false,
         }
     }
 }
@@ -135,6 +199,9 @@ impl Default for Spectrum {
 pub struct Tap {
     feed: Feed,
     absolute: Arc<AtomicBool>,
+    listeners: Arc<AtomicUsize>,
+    /// Whether the frame under way is sent, read once at its first sample.
+    on: bool,
 }
 
 impl Tap {
@@ -144,14 +211,19 @@ impl Tap {
         self.feed.format(rate, channels);
     }
 
-    /// Whether the tap wants the samples from before the user's volume is applied.
-    pub fn absolute(&self) -> bool {
-        self.absolute.load(Ordering::Relaxed)
+    /// Starts a frame: looks once whether anyone listens, and only then whether they want the
+    /// samples from before the user's volume, which is what it returns. Unheard, a frame costs
+    /// that one look.
+    pub fn begin(&mut self) -> bool {
+        self.on = self.listeners.load(Ordering::Relaxed) > 0;
+        self.on && self.absolute.load(Ordering::Relaxed)
     }
 
-    /// Takes one sample, `channel` being its place in its frame.
+    /// Takes one sample of the frame `begin` started, `channel` being its place in it.
     pub fn push(&mut self, channel: u16, sample: f32) {
-        self.feed.push(channel, sample);
+        if self.on {
+            self.feed.push(channel, sample);
+        }
     }
 }
 
@@ -168,6 +240,22 @@ impl Side {
             lane,
             samples: [0.; FFT_SIZE],
             smoothed: [0.; N_BANDS],
+        }
+    }
+
+    /// Whether every band has fallen to zero.
+    fn at_rest(&self) -> bool {
+        self.smoothed.iter().all(|level| *level == 0.)
+    }
+
+    /// Lowers every band one `DECAY` step towards zero, for a stretch with no samples.
+    fn fall(&mut self) {
+        for (band, level) in self.smoothed.iter_mut().enumerate() {
+            *level = match *level * (1. - DECAY) {
+                lower if lower < FALLEN => 0.,
+                lower => lower,
+            };
+            self.lane.set(band, *level);
         }
     }
 }
@@ -202,12 +290,24 @@ fn analyze(mut listener: Listener, spectrum: Spectrum) {
     let mut edges = Vec::new();
     // One accumulator per side: a source with more than two channels folds its odd lanes left
     // and its even ones right, which is close enough for a visualizer.
-    let mut sides = [Side::new(spectrum.left), Side::new(spectrum.right)];
+    let Spectrum {
+        left,
+        right,
+        listeners,
+        ..
+    } = spectrum;
+    let mut sides = [Side::new(left), Side::new(right)];
     let mut filled = 0usize;
     let mut buffer = vec![Complex32::default(); FFT_SIZE];
     // Held for the life of the analyzer, since `process` allocates a fresh one on every call.
     let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
     let mut empty = 0u32;
+    // When the ring last turned empty, and how many falls the bands took since. Nothing arrives
+    // while a track is paused, so without them the last levels would hold.
+    let mut silent: Option<Instant> = None;
+    let mut fallen = 0u128;
+    // How many frames in a row at the end of what was heard were silent.
+    let mut hushed = 0usize;
 
     loop {
         let Some(heard) = listener.next() else {
@@ -215,6 +315,23 @@ fn analyze(mut listener: Listener, spectrum: Spectrum) {
                 return;
             }
             empty = empty.saturating_add(1);
+            let now = Instant::now();
+            let quiet = now.duration_since(*silent.get_or_insert(now));
+            let hold = match hushed >= HUSHED_FRAMES {
+                true => Duration::ZERO,
+                false => SILENT_AFTER,
+            };
+            let due = quiet.saturating_sub(hold).as_millis() / FALL_STEP.as_millis();
+            while fallen < due {
+                fallen += 1;
+                sides.iter_mut().for_each(Side::fall);
+            }
+            // Nothing arrives until someone listens, and `listen` wakes the thread for that.
+            if listeners.load(Ordering::Relaxed) == 0 && sides.iter().all(Side::at_rest) {
+                std::thread::park_timeout(PARKED);
+                empty = empty.max(QUIET_AFTER);
+                continue;
+            }
             std::thread::sleep(match empty > QUIET_AFTER {
                 true => QUIET_POLL,
                 false => IDLE_POLL,
@@ -230,6 +347,12 @@ fn analyze(mut listener: Listener, spectrum: Spectrum) {
             }
         };
         empty = 0;
+        silent = None;
+        fallen = 0;
+        hushed = match frame.iter().all(|sample| sample.abs() <= HUSH) {
+            true => hushed.saturating_add(1),
+            false => 0,
+        };
 
         for (index, side) in sides.iter_mut().enumerate() {
             let mut sum = 0.;

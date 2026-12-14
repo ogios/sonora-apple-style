@@ -4,6 +4,8 @@ use crate::motion::{Motion, animates, ease_out_cubic};
 use crate::palette::{CoverPalette, of_image};
 use crate::skeleton::Skeleton;
 use crate::theme::ActiveTheme as _;
+use fast_image_resize::images::CroppedImage;
+use fast_image_resize::{FilterType, ResizeAlg, ResizeError, ResizeOptions, Resizer};
 use futures::AsyncReadExt as _;
 use futures::channel::oneshot;
 use gpui::prelude::*;
@@ -297,19 +299,49 @@ fn artwork_frame(image: DynamicImage, edge: u32) -> RgbaImage {
     let image = match edge == 0 || side <= edge {
         true => image,
         false => {
-            let square = match width == height {
-                true => image,
-                false => image.crop_imm((width - side) / 2, (height - side) / 2, side, side),
+            let square = [(width - side) / 2, (height - side) / 2, side, side];
+            let filter = match side > edge.saturating_mul(2) {
+                true => FilterType::Hamming,
+                false => FilterType::Bilinear,
             };
-            match side > edge.saturating_mul(2) {
-                true => square.thumbnail_exact(edge, edge),
-                false => square.resize_exact(edge, edge, imageops::FilterType::Triangle),
-            }
+            scaled(image, square, edge, edge, filter)
         }
     };
     let mut image = image.into_rgba8();
     bgra(&mut image);
     image
+}
+
+/// Scales the `crop` of `image`, given as left, top, width and height, to `width` by `height`
+/// in the image's own pixel format with the SIMD resizer. Alpha is filtered straight, as
+/// `imageops` does, so a translucent cover keeps the colours it had. The filter reads only pixels
+/// inside the crop, so the margins cut off a non-square cover never bleed into its edges.
+fn scaled(
+    image: DynamicImage,
+    crop: [u32; 4],
+    width: u32,
+    height: u32,
+    filter: FilterType,
+) -> DynamicImage {
+    let [left, top, across, down] = crop;
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(false);
+    let mut target = DynamicImage::new(width, height, image.color());
+    let resized = CroppedImage::new(&image, left, top, across, down)
+        .map_err(ResizeError::from)
+        .and_then(|view| Resizer::new().resize(&view, &mut target, &options));
+    match resized {
+        Ok(()) => target,
+        Err(error) => {
+            log::warn!("artwork: cannot resize a cover: {error}");
+            image.crop_imm(left, top, across, down).resize_exact(
+                width,
+                height,
+                imageops::FilterType::Triangle,
+            )
+        }
+    }
 }
 
 /// Scales decoded frames together to bound one cached image while preserving its aspect ratio.

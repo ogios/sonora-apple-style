@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::Window;
-use music::Spectrum;
+use music::{Listening, Spectrum};
 use ui::Levels;
 
 /// How long the drawn levels take to close 63% of the gap to the analyzer's. A time constant
@@ -16,6 +16,7 @@ const SILENT: f32 = 0.001;
 #[derive(Default)]
 pub struct VisualizerDrive {
     shown: Levels,
+    listening: Option<Listening>,
     beat: Option<Instant>,
 }
 
@@ -27,6 +28,7 @@ impl VisualizerDrive {
     /// Samples the current engine, or fades to silence while paused. Only a rendered view can
     /// request another frame, so leaving fullscreen cannot leave a background callback loop.
     pub fn show(&mut self, spectrum: Spectrum, playing: bool, window: &mut Window) {
+        self.listening = playing.then(|| spectrum.listen());
         let now = Instant::now();
         let rate = match self.beat.replace(now) {
             Some(beat) if now.duration_since(beat) < STALL => {
@@ -57,6 +59,7 @@ impl VisualizerDrive {
     }
 
     pub fn hide(&mut self) {
+        self.listening = None;
         self.beat = None;
         self.shown = Levels::default();
     }

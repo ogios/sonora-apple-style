@@ -52,8 +52,10 @@ directories. The build uses the pinned `rust-toolchain.toml` when rustup is acti
 the installed Rust compiler must support this checkout. Rust code is built with
 `-C target-cpu=native`, retaining the workspace's ThinLTO and single codegen unit. The package
 is intended for the build machine; another CPU may lack instructions used by the executable.
-The mold linker is installed as a build dependency to shorten linking time. No Widevine CDM
-is bundled.
+The mold linker is installed as a build dependency to shorten linking time. The executable
+uses packed relative relocations (RELR), which require glibc 2.36 or later. To build just
+the executable with RELR, run `cargo release-relr` from the repository
+root. The result is `target/release/sonora`. No Widevine CDM is bundled.
 
 Browser sign-in (including NetEase) needs `webkit2gtk-4.1`. Install `pipewire-alsa` or
 `pulseaudio-alsa` for your sound server and the appropriate Vulkan driver for your GPU.

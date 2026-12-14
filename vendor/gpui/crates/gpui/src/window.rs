@@ -5046,11 +5046,17 @@ impl Window {
         self.idle_gpu_release_armed = true;
         let handle = self.handle;
         cx.spawn(async move |cx| {
+            let mut delay = IDLE_GPU_RELEASE;
             loop {
-                cx.background_executor().timer(IDLE_GPU_RELEASE).await;
-                let now = cx.background_executor().now();
-                let released = handle.update(cx, |_, window, _| {
-                    if now.duration_since(window.last_present) < IDLE_GPU_RELEASE {
+                cx.background_executor().timer(delay).await;
+                let released = handle.update(cx, |_, window, cx| {
+                    // A presentation while asleep moves the deadline, not the entire timer.
+                    let idle = cx
+                        .background_executor()
+                        .now()
+                        .duration_since(window.last_present);
+                    if idle < IDLE_GPU_RELEASE {
+                        delay = IDLE_GPU_RELEASE - idle;
                         return false;
                     }
                     window.platform_window.release_idle_gpu_memory();

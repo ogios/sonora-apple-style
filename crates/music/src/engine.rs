@@ -17,8 +17,8 @@
 //! Loudness normalisation lives here too. A provider only reports how loud a track is, and the
 //! engine decides what gain that earns.
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -163,7 +163,8 @@ pub trait Fetch: Send + Sync + 'static {
     }
 }
 
-/// Starts an engine for `fetch`. The pair it hands back is what a `PlaybackFactory` returns.
+/// Prepares an engine for `fetch`, starting its workers on demand.
+/// The pair it hands back is what a `PlaybackFactory` returns.
 pub fn start<F: Fetch>(
     fetch: F,
     config: PlaybackConfig,
@@ -175,15 +176,20 @@ pub fn start<F: Fetch>(
     let name = fetch.name();
     let shelf = fetch.shelf().cloned();
     let offline = fetch.plays_offline();
-    let spawned = std::thread::Builder::new()
-        .name(format!("{name}-playback"))
-        .spawn(move || run(Arc::new(fetch), config, command_rx, events, engine_spectrum));
-    if let Err(error) = spawned {
-        log::error!("playback: cannot spawn the {name} engine thread: {error}");
-    }
+    let start: StartEngine = Box::new(move |config| {
+        let spawned = std::thread::Builder::new()
+            .name(format!("{name}-playback"))
+            .spawn(move || run(Arc::new(fetch), config, command_rx, events, engine_spectrum));
+        if let Err(error) = spawned {
+            log::error!("playback: cannot spawn the {name} engine thread: {error}");
+        }
+    });
     (
         Box::new(Handle {
-            commands,
+            commands: Commands {
+                tx: commands,
+                pending: Mutex::new(Some((config, start))),
+            },
             spectrum,
             shelf,
             offline,
@@ -240,8 +246,38 @@ enum Job<F: Fetch> {
     Gain(f32),
 }
 
+/// Keep the provider and its channels, but no worker threads or output device,
+/// until the first request that actually needs the engine.
+type StartEngine = Box<dyn FnOnce(PlaybackConfig) + Send>;
+
+struct Commands {
+    tx: UnboundedSender<Command>,
+    pending: Mutex<Option<(PlaybackConfig, StartEngine)>>,
+}
+
+impl Commands {
+    /// Keep only the latest gain until the first load, preload or download.
+    fn send(&self, command: Command) -> Result<(), tokio::sync::mpsc::error::SendError<Command>> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((config, _)) = pending.as_mut() {
+            match command {
+                Command::Gain(gain) => {
+                    config.gain = gain;
+                    return Ok(());
+                }
+                Command::Play | Command::Pause | Command::Seek(_) => return Ok(()),
+                Command::Load { .. } | Command::Preload { .. } | Command::Download { .. } => {}
+            }
+            if let Some((config, start)) = pending.take() {
+                start(config);
+            }
+        }
+        self.tx.send(command)
+    }
+}
+
 struct Handle {
-    commands: UnboundedSender<Command>,
+    commands: Commands,
     spectrum: Spectrum,
     /// Where the provider keeps tracks, which says what is downloaded without asking the
     /// engine thread.

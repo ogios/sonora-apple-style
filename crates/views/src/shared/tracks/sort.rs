@@ -1,34 +1,41 @@
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 use gpui::SharedString;
 use music::Track;
+use ui::Sort;
 
 use super::TrackField;
-use crate::shared::text::{folded, holds};
+use crate::shared::text::{fold, holds};
 
-pub(super) fn compare(tracks: &[Track], field: TrackField, a: usize, b: usize) -> Ordering {
+/// Read each track key once per sort, preserving the source order for ties.
+pub(super) fn by_field(tracks: &[Track], field: TrackField, direction: Sort, rows: &mut [usize]) {
     let text =
-        |index: usize, pick: fn(&Track) -> &str| tracks.get(index).map(pick).unwrap_or_default();
-    let folded = |pick: fn(&Track) -> &str| folded(text(a, pick), text(b, pick));
+        |row: usize, pick: fn(&Track) -> &str| fold(tracks.get(row).map(pick).unwrap_or_default());
 
     match field {
-        TrackField::Title => folded(|track| &track.name),
-        TrackField::Artists => folded(|track| &track.artists),
-        TrackField::Album => folded(|track| &track.album),
-        TrackField::AddedAt | TrackField::PlayedAt => tracks
-            .get(a)
-            .and_then(|track| track.added_at)
-            .cmp(&tracks.get(b).and_then(|track| track.added_at)),
-        TrackField::AddedBy => folded(contributor),
-        TrackField::Plays => tracks
-            .get(a)
-            .and_then(|track| track.playcount)
-            .cmp(&tracks.get(b).and_then(|track| track.playcount)),
-        TrackField::Duration => tracks
-            .get(a)
-            .map(|track| track.duration)
-            .cmp(&tracks.get(b).map(|track| track.duration)),
-        TrackField::Index | TrackField::Cover => a.cmp(&b),
+        TrackField::Title => ranked(rows, direction, |row| text(row, |track| &track.name)),
+        TrackField::Artists => ranked(rows, direction, |row| text(row, |track| &track.artists)),
+        TrackField::Album => ranked(rows, direction, |row| text(row, |track| &track.album)),
+        TrackField::AddedAt | TrackField::PlayedAt => ranked(rows, direction, |row| {
+            tracks.get(row).and_then(|track| track.added_at)
+        }),
+        TrackField::AddedBy => ranked(rows, direction, |row| text(row, contributor)),
+        TrackField::Plays => ranked(rows, direction, |row| {
+            tracks.get(row).and_then(|track| track.playcount)
+        }),
+        TrackField::Duration => ranked(rows, direction, |row| {
+            tracks.get(row).map(|track| track.duration)
+        }),
+        TrackField::Index | TrackField::Cover => ranked(rows, direction, |row| row),
+    }
+}
+
+/// Sorts `rows` by the key each one maps to, reading every key once. Rows whose keys tie keep
+/// the order they came in, in either direction.
+fn ranked<K: Ord>(rows: &mut [usize], direction: Sort, key: impl Fn(usize) -> K) {
+    match direction {
+        Sort::Ascending => rows.sort_by_cached_key(|&row| key(row)),
+        Sort::Descending => rows.sort_by_cached_key(|&row| Reverse(key(row))),
     }
 }
 
