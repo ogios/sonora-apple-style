@@ -7,7 +7,10 @@
 //! pointer as a small card with its icon, and the items of the slot under it step aside to
 //! leave a hole where it would land.
 
+mod lens;
 mod tools;
+
+pub(crate) use lens::Lens;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1085,6 +1088,10 @@ pub(crate) fn control(
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
+    button(item, slot, variant, window, cx).map(IntoElement::into_any_element)
+}
+
+fn button(item: Item, slot: Slot, variant: Variant, window: &Window, cx: &App) -> Option<Button> {
     if !present(item, window, cx) {
         return None;
     }
@@ -1096,36 +1103,28 @@ pub(crate) fn control(
     let button = lit(item, slot, face(item, slot, variant, id, cx), cx)
         .disabled(!tool.enabled(cx))
         .on_click(move |_, window, cx| tool.press(window, cx));
-    if slot.stacks() && matches!(variant, Variant::Full) && ui::liquid(cx) && tool.route().is_some()
-    {
-        return Some(sidebar_link(button, tool.on(cx) == Some(true), cx));
-    }
-    Some(button.into_any_element())
+    Some(button)
 }
 
-/// Top-level and nested routes share one sliding selection, independent of panel toggles.
-pub(super) fn sidebar_link(button: Button, active: bool, cx: &App) -> AnyElement {
-    div()
-        .relative()
-        .flex_none()
-        .w_full()
-        .when(active, |this| {
-            this.child(
-                div().absolute().inset_0().child(
-                    Flight::new("sidebar-selection", ui::liquid_pill(div().size_full(), cx))
-                        .seen_as("sidebar-selection")
-                        .lands_from("sidebar-selection")
-                        .recent()
-                        .unscaled(),
-                ),
-            )
-        })
-        .child(button.when(active, |button| {
-            button
-                .lit(false, cx.theme().sidebar_accent)
-                .backgroundless()
-        }))
-        .into_any_element()
+impl Lens {
+    /// Route buttons share the sidebar lens; panel toggles keep their own highlights.
+    pub(crate) fn control(
+        &self,
+        item: Item,
+        slot: Slot,
+        variant: Variant,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let button = button(item, slot, variant, window, cx)?;
+        let tool = tool(item);
+        if matches!(variant, Variant::Full) && ui::liquid(cx) && tool.route().is_some() {
+            let visible = slot != Slot::Library
+                || Sonora::global(cx).settings.read(cx).sidebar_library_open();
+            return Some(self.link(button, visible && tool.on(cx) == Some(true), cx));
+        }
+        Some(button.into_any_element())
+    }
 }
 
 /// Whether what `item` opens is on show, or `None` for an item that opens nothing to light it by.

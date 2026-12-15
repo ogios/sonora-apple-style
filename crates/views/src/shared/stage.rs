@@ -87,6 +87,7 @@ impl RenderOnce for Stage {
             true => metrics.pad,
             false => snapped(Banner::rise(metrics.cover), window),
         };
+        let inset = inset + Chrome::title_reach(window, cx);
         let (height, hero) = (inset + rise + metrics.cover, inset + rise);
         let sides = Chrome::sides(Pixels::ZERO, window, cx);
         let scrolled = self.bar.read(cx).offset();

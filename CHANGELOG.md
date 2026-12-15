@@ -76,6 +76,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Keep the glass player inside the page with larger controls.
+- Keep glass icon buttons circular and selected tabs outlined.
+- Extend page banners behind glass navigation controls.
+- Restore queue tabs, icon controls and remaining track count.
+- Expand Liquid Glass seek and volume sliders on hover.
+- Keep sidebar highlights whole and animate selection resizing and hover.
+
 - A first launch opens the sign-in page again instead of starting YouTube Music as a guest.
 - Apple Music shows every album in your library and favorites, including ones Apple lists with only a name.
 - On Linux, Sonora names its audio stream, so volume mixers list it as Sonora and remember its volume, and Discord screen share can find it.

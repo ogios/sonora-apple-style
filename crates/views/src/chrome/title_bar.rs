@@ -24,13 +24,15 @@ use crate::shared::marks::ProviderMark;
 use i18n::t;
 use input::{Refresh, ToggleSidebar};
 use router::{Destination, Navigation, Screen, SettingsPage, navigate, open_settings};
-use state::{AppSettings, Item, ProviderInfo, Session, Shelf, Slot, Sonora, Source};
+use state::{AppSettings, Item, ProviderInfo, Session, Shelf, SideTab, Slot, Sonora, Source};
 
 const SYSTEM_ZOOMS: bool = cfg!(target_os = "windows");
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
 /// The room between the back, forward and refresh buttons.
 const HISTORY_GAP: Rems = Rems(0.25);
+/// Distance from the sheet edge to its history capsule.
+const SHEET_INSIDE: Pixels = px(14.);
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
 /// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
 const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
@@ -63,6 +65,7 @@ pub(crate) struct TitleBarOptions {
     pub navigation: bool,
     pub sidebar_open: bool,
     pub sidebar_right: Option<bool>,
+    pub side_tab: Option<SideTab>,
     pub border: bool,
     /// Gives the bar the chrome's colour, for a shell whose page lies on it as a sheet.
     pub sheet: bool,
@@ -77,6 +80,7 @@ impl Default for TitleBarOptions {
             navigation: false,
             sidebar_open: false,
             sidebar_right: None,
+            side_tab: None,
             border: true,
             sheet: false,
             content: None,
@@ -87,6 +91,7 @@ impl Default for TitleBarOptions {
 
 pub(crate) enum TitleBarEvent {
     ToggleSidebarRight,
+    SwitchSide(SideTab),
 }
 
 pub(crate) struct TitleBar {
@@ -284,6 +289,68 @@ impl TitleBar {
         )
     }
 
+    /// The right sidebar's switch between the queue and the lyrics, standing over the
+    /// sidebar's top left edge.
+    fn side_switch(
+        &self,
+        showing: SideTab,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = *cx.theme();
+        // The tabs carry their names where the sidebar has room for them beside its toggle,
+        // and only their glyphs where it does not, as at a large font in a narrow sidebar.
+        let queue = t!("queue-title");
+        let lyrics = t!("lyrics-title");
+        let per_tab = theme.metrics.control_small + ui::SMALL_INSET * 2.;
+        let needed = ui::text_width(queue.clone(), window)
+            + ui::text_width(lyrics.clone(), window)
+            + per_tab * 2.;
+        let room = width - theme.metrics.pad * 3. - theme.metrics.control_small * 2.5;
+        let named = needed <= room;
+        let tab = |id: &'static str,
+                   icon: &'static str,
+                   label: SharedString,
+                   key: &'static str,
+                   tab: SideTab| {
+            let chosen = showing == tab;
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .when(named, |button| button.label(label))
+                .when(!named, |button| button.tooltip(key))
+                .selected(chosen)
+                .tint(match chosen {
+                    true => theme.foreground,
+                    false => theme.muted_foreground,
+                })
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(TitleBarEvent::SwitchSide(tab))))
+        };
+
+        div()
+            .flex_none()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(ui::TabBar::new("side-switch").p_0p5().items([
+                tab(
+                    "side-switch-queue",
+                    "icons/list-music.svg",
+                    queue,
+                    "queue-title",
+                    SideTab::Queue,
+                ),
+                tab(
+                    "side-switch-lyrics",
+                    "icons/mic-vocal.svg",
+                    lyrics,
+                    "lyrics-title",
+                    SideTab::Lyrics,
+                ),
+            ]))
+    }
+
     fn lyrics_toggle(&self, open: bool, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -436,6 +503,9 @@ impl TitleBar {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Picker::icon("account", &self.popovers, "icons/circle-user-round.svg")
+                    .when(ui::liquid(cx), |picker| {
+                        ui::liquid_control(picker.rounded_full(), cx)
+                    })
                     .tooltip("tool-account")
                     .name(t!("tool-account"))
                     .width(Picker::REGULAR)
@@ -509,10 +579,18 @@ impl Render for TitleBar {
         let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
         let navigation = self.options.navigation;
+        let navigation_glass = navigation && ui::liquid(cx);
         let sidebar_right = self
             .options
             .sidebar_right
             .filter(|_| SidebarRight::available(window));
+        let right = super::Chrome::get(cx).sidebar_right;
+        let split = navigation_glass && sidebar_right == Some(true);
+        let tabs = self.options.side_tab.filter(|tab| {
+            split
+                && matches!(tab, SideTab::Queue | SideTab::Lyrics)
+                && self.settings.read(cx).lyrics_enabled()
+        });
         let content = self.options.content.clone();
         let window_fullscreen = window.is_fullscreen();
         let settings = self.settings.read(cx);
@@ -544,18 +622,17 @@ impl Render for TitleBar {
             .items_center()
             .w_full()
             .h(height)
-            .when(navigation && ui::liquid(cx), |this| {
-                this.pt(theme.metrics.pad * 1.5)
-            })
+            .when(navigation_glass, |this| this.pt(theme.metrics.pad * 1.5))
             .flex_none()
             .when_some(radius, |this, radius| this.rounded_t(radius))
             // A sheet's bar is chrome, which paints its own part of any window. The page colour
             // a see-through window gets from the root, under every shell without a sheet.
             .when(
-                !self.options.transparent && (self.options.sheet || !theme.transparent),
+                !self.options.transparent
+                    && !navigation_glass
+                    && (self.options.sheet || !theme.transparent),
                 |this| {
                     this.bg(match self.options.sheet {
-                        true if ui::liquid(cx) => ui::liquid_ground(cx),
                         true => theme.sidebar,
                         false => theme.background,
                     })
@@ -568,22 +645,6 @@ impl Render for TitleBar {
             .border_color(match self.options.border {
                 true => theme.title_bar_border,
                 false => gpui::transparent_black(),
-            })
-            .when(navigation && ui::liquid(cx), |this| {
-                let chrome = super::Chrome::get(cx);
-                this.child(
-                    div()
-                        .absolute()
-                        .left(chrome.sidebar_left)
-                        .right(chrome.sidebar_right)
-                        .top(ui::liquid_gap(cx))
-                        .bottom_0()
-                        .rounded_t(ui::liquid_radius(cx))
-                        .bg(theme.background)
-                        .border_t_1()
-                        .border_x_1()
-                        .border_color(ui::liquid_rim(cx)),
-                )
             })
             .window_control_area(gpui::WindowControlArea::Drag)
             .on_mouse_down(
@@ -623,12 +684,10 @@ impl Render for TitleBar {
                         (false, Some(inset)) => this.pl(inset),
                         (false, None) => this.pl_3(),
                     })
-                    .when(navigation && ui::liquid(cx), |this| {
-                        this.min_w(super::Chrome::get(cx).sidebar_left + theme.metrics.pad)
+                    .when(navigation_glass, |this| {
+                        this.min_w(super::Chrome::get(cx).sidebar_left)
                     })
-                    // The sidebar toggle sits as close to the history buttons as they sit to
-                    // each other.
-                    .map(|this| match navigation {
+                    .map(|this| match navigation && !navigation_glass {
                         true => this.pr_1(),
                         false => this.pr_3(),
                     })
@@ -654,16 +713,14 @@ impl Render for TitleBar {
                     .min_w_0()
                     .gap(panels::spacing(window))
                     .items_center()
+                    .when(navigation_glass, |this| this.pl(SHEET_INSIDE))
                     .when(navigation, |this| {
                         this.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .when(ui::liquid(cx), |this| {
-                                    ui::liquid_control(
-                                        this.rounded_full().px(theme.metrics.pad),
-                                        cx,
-                                    )
+                                    ui::liquid_control(this.flex_none().rounded_full().p_0p5(), cx)
                                 })
                                 .child(start),
                         )
@@ -682,10 +739,14 @@ impl Render for TitleBar {
                         )
                     })
                     .map(|this| match (navigation, content) {
-                        (true, Some(content)) => this.child(content).child(Self::segment_rule(cx)),
+                        (true, Some(content)) => this
+                            .child(content)
+                            .when(!split, |this| this.child(Self::segment_rule(cx))),
                         (_, content) => this.children(content),
                     })
+                    .when(navigation, |this| this.child(end))
                     .map(|this| match navigation || sidebar_right.is_some() {
+                        _ if split => this.pr_3(),
                         true => this.pr_1(),
                         false => this.pr_3(),
                     }),
@@ -698,9 +759,15 @@ impl Render for TitleBar {
                         .items_center()
                         .gap_1()
                         .pr_3()
-                        // The end slot stands right beside the account button, past the rule after
-                        // the current screen's controls, so it stays put as they come and go.
-                        .when(navigation, |this| this.child(end).child(self.account(cx)))
+                        .when(split, |this| {
+                            this.w(right)
+                                .pl(theme.metrics.pad * 1.5)
+                                .when_some(tabs, |this, tab| {
+                                    this.child(self.side_switch(tab, right, window, cx))
+                                })
+                                .child(div().flex_1())
+                        })
+                        .when(navigation, |this| this.child(self.account(cx)))
                         .when_some(sidebar_right, |this, open| {
                             this.child(self.lyrics_toggle(open, cx))
                         }),

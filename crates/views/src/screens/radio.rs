@@ -411,6 +411,7 @@ impl Render for RadioView {
         };
 
         let page = Page::new("radio-page", &self.scrollbar)
+            .banner()
             .pt(inset)
             .pb(inset)
             // The list meets the hero the way every other track table does, and only cards keep

@@ -12,6 +12,8 @@ use crate::chrome::Chrome;
 
 /// How wide the content column grows at most.
 const COLUMN: Pixels = px(640.);
+/// Drill rows and search highlights extend three spacing units past the text column.
+const ROW_OVERHANG: f32 = 0.75;
 /// How far past the header the rows keep dissolving, so the handoff under its blur has no hard
 /// edge where sharp content comes out of the haze.
 const FADE_TAIL: Pixels = px(48.);
@@ -48,6 +50,7 @@ impl Layout {
             Room::Tight | Room::Snug => metrics.pad * 2.,
             Room::Roomy | Room::Wide | Room::Vast | Room::Grand => metrics.inset,
         };
+        let margin = margin.max(window.pixel_snap(window.rem_size() * ROW_OVERHANG) + metrics.pad);
         let content = Chrome::content(window, cx);
         let width = (content - margin * 2.).clamp(Pixels::ZERO, COLUMN);
         let header = cx.try_global::<HeaderHeight>().and_then(|height| height.0);

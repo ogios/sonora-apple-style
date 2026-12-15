@@ -500,17 +500,14 @@ impl HoverFade {
     }
 }
 
-/// A highlight that comes on at once and fades out. It stands at 1 while the pointer or its
-/// owner lights the element and eases to 0 over `DIM` once both let go. [`glowing`] keeps one
-/// for an element, and an element with a hover listener of its own feeds one from
-/// [`Glow::keyed`].
+/// A highlight that fades in and out under the pointer. An active selection lights at once.
+/// An element with its own hover listener feeds one from [`Glow::keyed`].
 #[derive(Default)]
 pub struct Glow {
     hovered: bool,
-    /// The level the last read showed while something lit the element, 0 once nothing did.
-    lit: f32,
-    /// When the light went off and the level it fades from, while the fade still runs.
-    dimming: Option<(Instant, f32)>,
+    target: f32,
+    level: f32,
+    transition: Option<(Instant, f32)>,
 }
 
 impl Glow {
@@ -546,7 +543,7 @@ impl Glow {
     /// Whether nothing lights the element and no fade runs, so every level it gives is 0 until
     /// the pointer comes back.
     pub fn dark(&self) -> bool {
-        !self.hovered && self.lit == 0. && self.dimming.is_none()
+        !self.hovered && self.level == 0. && self.transition.is_none()
     }
 
     /// The same as [`level`](Self::level), for a caller that asks for the next frame itself
@@ -562,24 +559,22 @@ impl Glow {
             (false, true) => hover,
             (false, false) => 0.,
         };
-        if peak > 0. {
-            self.lit = peak;
-            self.dimming = None;
+        if self.target != peak {
+            self.target = peak;
+            self.transition = Some((Instant::now(), self.level));
+        }
+        let Some((since, from)) = self.transition else {
+            return (peak, false);
+        };
+        let span = Motion::Base.span().as_secs_f32() * (peak - from).abs();
+        let passed = since.elapsed().as_secs_f32() / span.max(f32::EPSILON);
+        if on || cx.reduce_motion() || passed >= 1. {
+            self.level = peak;
+            self.transition = None;
             return (peak, false);
         }
-        let from = std::mem::take(&mut self.lit);
-        if from > 0. && !cx.reduce_motion() {
-            self.dimming = Some((Instant::now(), from));
-        }
-        let Some((since, from)) = self.dimming else {
-            return (0., false);
-        };
-        let passed = since.elapsed().as_secs_f32() / dim_span().as_secs_f32().max(f32::EPSILON);
-        if passed >= 1. {
-            self.dimming = None;
-            return (0., false);
-        }
-        (from * (1. - ease_out_quad(passed)), true)
+        self.level = from + (peak - from) * css_ease(passed);
+        (self.level, true)
     }
 }
 
@@ -620,7 +615,7 @@ pub(crate) fn solid_fill(style: &StyleRefinement) -> Option<Hsla> {
     style.background.as_ref()?.color()?.as_solid()
 }
 
-/// Hover highlights that fade out, in place of `hover`. Each needs an element with an id that
+/// Hover highlights that fade in and out, in place of `hover`. Each needs an element with an id that
 /// is unique within the view, and leaves it no `on_hover` for anything else.
 pub trait Glowing: StatefulInteractiveElement + Styled + Sized {
     /// Follows the pointer over the element and answers how lit it is, as [`Glow::peaked`]
@@ -665,13 +660,13 @@ pub trait Glowing: StatefulInteractiveElement + Styled + Sized {
         hearing(self, glow, Some(Box::new(heard)))
     }
 
-    /// Fills the element with `fill` under the pointer at once, and lets the fill fade back to
+    /// Fills the element with `fill` under the pointer gradually, and lets the fill fade back to
     /// the element's own background once the pointer leaves. Call it after `bg`.
     fn glow(self, fill: Hsla, window: &mut Window, cx: &mut App) -> Self {
         Light::Fill(fill).shine(self, None, window, cx)
     }
 
-    /// Turns the element's text from `rest` to `fill` under the pointer at once, and fades it
+    /// Turns the element's text from `rest` to `fill` under the pointer gradually, and fades it
     /// back once the pointer leaves.
     fn glow_text(self, rest: Hsla, fill: Hsla, window: &mut Window, cx: &mut App) -> Self {
         Light::Text(rest, fill).shine(self, None, window, cx)

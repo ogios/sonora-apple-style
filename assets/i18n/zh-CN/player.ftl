@@ -1,5 +1,6 @@
 # queue panel
 queue-title = 播放队列
+queue-items = { $count } 项
 queue-history = 历史记录
 queue-now-playing = 正在播放
 queue-from = 来自

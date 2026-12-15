@@ -1,5 +1,10 @@
 # queue panel
 queue-title = Queue
+queue-items =
+    { $count ->
+        [one] { $count } item
+       *[other] { $count } items
+    }
 queue-history = History
 queue-now-playing = Now playing
 queue-from = From

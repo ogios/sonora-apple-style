@@ -34,6 +34,8 @@ use crate::shared::shell_swap::{COVER_FLIGHT, Phase, ShellSwap};
 use crate::shared::transport::Transport;
 use crate::shared::volume::{RisingVolume, VolumeHost, rising_volume, volume_slider};
 
+const CAPSULE_BORDER: Pixels = px(1.);
+const CAPSULE_MAX: Pixels = px(520.);
 const SEEK_MAX: f32 = 560.;
 const VOLUME_WIDTH: f32 = 110.;
 /// The least a volume slider that gives way to the seek bar shrinks to.
@@ -171,6 +173,8 @@ impl PlayerBar {
         let library = Sonora::global(cx).library.clone();
         let settings = Sonora::global(cx).settings.clone();
         let devices = Sonora::global(cx).devices.clone();
+        let chrome = Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         cx.observe(&queue, |_, _, cx| cx.notify()).detach();
@@ -467,6 +471,14 @@ impl PlayerBar {
                     div().when(away, |this| this.invisible()).child(
                         Artwork::new(cover)
                             .size(artwork)
+                            .when(Self::glass_player(cx), |art| {
+                                // Concentric with the track capsule, including its border.
+                                let inset = cx.theme().metrics.pad + CAPSULE_BORDER;
+                                art.corner_radius(
+                                    (ui::liquid_radius(cx) - inset)
+                                        .clamp(Pixels::ZERO, artwork * 0.3),
+                                )
+                            })
                             .transition("now-playing-cover"),
                     ),
                 )
@@ -535,19 +547,28 @@ impl PlayerBar {
         !Chrome::window_room(window).fits(Self::one_row(layout))
     }
 
+    /// Classic glass always follows the sheet rather than widening over the sidebars.
+    pub(crate) fn glass_player(cx: &App) -> bool {
+        ui::liquid(cx) && Self::layout(cx) == PlayerBarLayout::Classic
+    }
+
+    /// Split the controls only when even a folded volume cannot fit beside playback.
+    fn split_tools(window: &Window, cx: &App) -> bool {
+        let inside =
+            Chrome::content(window, cx) - Self::clear(cx) * 2. - cx.theme().metrics.pad * 6.;
+        inside < Transport::roomy_width(window, cx) + Self::rising_side(window, cx)
+    }
+
     /// The full-width glass player keeps its transport and track on opposite sides of the seek line.
     fn liquid_classic(window: &Window, cx: &App) -> bool {
-        ui::liquid(cx)
-            && Self::layout(cx) == PlayerBarLayout::Classic
+        Self::glass_player(cx)
             && Chrome::room(window, cx).fits(Room::Wide)
             && window.viewport_size().width >= window.viewport_size().height
     }
 
     /// When the sheet narrows, the track capsule gets its own row under the controls.
     fn liquid_stack(window: &Window, cx: &App) -> bool {
-        ui::liquid(cx)
-            && Self::layout(cx) == PlayerBarLayout::Classic
-            && !Self::liquid_classic(window, cx)
+        Self::glass_player(cx) && !Self::liquid_classic(window, cx)
     }
 
     /// A slim line opens to reveal its clocks on hover.
@@ -678,7 +699,7 @@ impl PlayerBar {
     pub(crate) fn floating(window: &Window, cx: &App) -> bool {
         let settings = Sonora::global(cx).settings.read(cx);
         let layout = settings.player_bar_layout();
-        if Self::liquid_stack(window, cx) {
+        if Self::glass_player(cx) {
             return true;
         }
         let wanted = ui::liquid(cx)
@@ -726,8 +747,12 @@ impl PlayerBar {
         match Self::floating(window, cx) {
             true if Self::liquid_stack(window, cx) => ui::snapped(
                 cx.theme().metrics.player_bar
-                    + cx.theme().metrics.pad * 11.5
-                    + cx.theme().metrics.thumb,
+                    + cx.theme().metrics.pad * 13.5
+                    + cx.theme().metrics.row
+                    + match Self::split_tools(window, cx) {
+                        true => cx.theme().metrics.control + cx.theme().metrics.pad,
+                        false => Pixels::ZERO,
+                    },
                 window,
             ),
             true if Self::liquid_classic(window, cx) => ui::snapped(
@@ -853,6 +878,7 @@ impl PlayerBar {
     /// the window's foot.
     fn cover(window: &Window, cx: &App) -> Pixels {
         match Self::floating(window, cx) {
+            true if Self::glass_player(cx) => ui::snapped(cx.theme().metrics.row, window),
             true if ui::liquid(cx) => {
                 ui::snapped(cx.theme().metrics.thumb + cx.theme().metrics.pad, window)
             }
@@ -1201,6 +1227,19 @@ impl Render for PlayerBar {
         let content = match (stacked, layout) {
             _ if Self::liquid_stack(window, cx) => {
                 let pad = theme.metrics.pad;
+                let split = Self::split_tools(window, cx);
+                let transport = Transport::roomy_width(window, cx);
+                let free = row
+                    - Self::rising_side(window, cx)
+                    - match split {
+                        true => Pixels::ZERO,
+                        false => transport + pad,
+                    }
+                    - window.rem_size() * VOLUME_GAP;
+                let volume = match free >= px(VOLUME_TIGHT) {
+                    true => Volume::Slider(free.min(px(VOLUME_WIDTH))),
+                    false => Volume::Rising,
+                };
                 base.flex_col()
                     .justify_center()
                     .gap(pad)
@@ -1211,21 +1250,26 @@ impl Render for PlayerBar {
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .child(Transport::new(&self.playback))
+                            .when(split, |row| row.flex_col().gap(pad))
+                            .child(Transport::new(&self.playback).big(row >= transport))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .child(buttons)
-                                    .child(self.sound(Volume::Rising, cx))
+                                    .gap(pad)
+                                    .child(self.sound(volume, cx))
                                     .child(self.fullscreen_button(cx)),
                             ),
                     )
                     .child(
-                        div().w_full().flex().child(
+                        div().w_full().flex().justify_center().child(
                             self.now_playing(true, window, cx)
+                                .max_w(CAPSULE_MAX)
                                 .rounded(ui::liquid_radius(cx))
-                                .bg(theme.secondary)
+                                .bg(theme.foreground.opacity(0.06))
+                                .border_1()
+                                .border_color(theme.foreground.opacity(0.08))
                                 .p(pad),
                         ),
                     )
@@ -1257,9 +1301,9 @@ impl Render for PlayerBar {
                                     .flex_1()
                                     .min_w_0()
                                     .rounded(ui::liquid_radius(cx))
-                                    .bg(theme.secondary)
+                                    .bg(theme.foreground.opacity(0.06))
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(theme.foreground.opacity(0.08))
                                     .p(pad),
                             )
                             .child(

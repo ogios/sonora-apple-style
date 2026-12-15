@@ -196,6 +196,7 @@ impl Render for HistoryView {
 
         let note = self.note(cx);
         let page = Page::new("history-page", &self.scrollbar)
+            .banner()
             .pt(inset)
             .pb(inset)
             .child(Stage::new(self.header(cx), &self.scrollbar).accent())

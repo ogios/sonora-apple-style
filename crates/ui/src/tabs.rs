@@ -388,6 +388,7 @@ impl RenderOnce for TabBar {
                     })
             })
             .children({
+                let cx = &*cx;
                 let count = items.len();
                 let mut lens = lens.and_then(|(_, drawn)| drawn);
                 items.into_iter().enumerate().map(move |(index, item)| {
@@ -402,7 +403,12 @@ impl RenderOnce for TabBar {
                             |item| item.rounded_full(),
                             |item| item.rounded(radius),
                         );
-                    if selected && let Some(drawn) = lens.take() {
+                    // Keep the inner glass rim on the first frame, with reduced motion,
+                    // and when a bar has several selected tabs.
+                    if liquid && selected {
+                        let drawn = lens
+                            .take()
+                            .unwrap_or_else(|| liquid_pill(div().absolute().inset_0(), cx));
                         return div()
                             .relative()
                             .flex()

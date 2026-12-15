@@ -298,6 +298,7 @@ impl Render for ReleasesView {
         let note = self.note(shown, cx);
 
         Page::new("releases-page", &self.scrollbar)
+            .banner()
             .py(pad)
             .child(Stage::new(self.header(count, cx), &self.scrollbar).accent())
             .child(

@@ -206,7 +206,7 @@ impl Render for Toolbar {
                 self.slots
                     .slot(tool.key, tool.shown, tool.element, window, cx)
                     .map(|tool| match ui::liquid(cx) {
-                        true => ui::liquid_control(div().flex().rounded_full(), cx)
+                        true => ui::liquid_control(div().flex().flex_none().rounded_full(), cx)
                             .child(tool)
                             .into_any_element(),
                         false => tool.into_any_element(),

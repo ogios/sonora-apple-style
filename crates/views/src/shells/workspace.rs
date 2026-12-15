@@ -343,6 +343,7 @@ impl Shell for Workspace {
             navigation: true,
             sidebar_open: self.sidebar.read(cx).is_open(),
             sidebar_right: Some(self.sidebar_right.read(cx).is_open()),
+            side_tab: Some(self.sidebar_right.read(cx).tab()),
             // The page lies on the chrome as a sheet with its own edge.
             border: false,
             sheet: true,
@@ -404,6 +405,7 @@ impl Render for Workspace {
             true => ui::liquid_gap(cx),
             false => Pixels::ZERO,
         };
+        let reach = Chrome::title_reach(window, cx);
         let sheet_start = left.max(gap);
         let sheet_end = right.max(gap);
         Chrome::publish(
@@ -514,6 +516,13 @@ impl Render for Workspace {
                 ),
                 false => (Pixels::ZERO, viewport),
             };
+            // The classic glass bar reflows inside the sheet, even under a resting pointer.
+            if PlayerBar::glass_player(cx) {
+                self.island_glide = None;
+                self.island_shift = None;
+                self.island_at = Some((sheet, width));
+                return (sheet, width);
+            }
             // Off the page the island stands at the window's centre, so turning the page on
             // glides it over from there.
             let target = match page && PlayerBar::island_fits(width, window, cx) {
@@ -720,9 +729,10 @@ impl Render for Workspace {
                                     .flex_col()
                                     .flex_1()
                                     .min_h_0()
-                                    .when(hidden > 0. || !departing.is_empty(), |this| {
-                                        this.overflow_hidden()
-                                    })
+                                    .when(
+                                        !liquid && (hidden > 0. || !departing.is_empty()),
+                                        |this| this.overflow_hidden(),
+                                    )
                                     .child(
                                         div()
                                             .absolute()
@@ -782,9 +792,8 @@ impl Render for Workspace {
                             .when_else(
                                 ui::liquid(cx),
                                 |this| {
-                                    ui::liquid_sheet(this, cx)
-                                        .rounded_t_none()
-                                        .border_t_0()
+                                    ui::liquid_sheet(this.mt(-reach).pt(reach), cx)
+                                        .clip_corners()
                                         .overflow_hidden()
                                 },
                                 |this| this.child(sheet_frame(corners, edges, cx)),

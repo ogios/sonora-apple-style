@@ -348,6 +348,14 @@ impl Chrome {
         Self::get(cx).reserved_right
     }
 
+    /// How far the glass sheet and its banner extend behind the title controls.
+    pub(crate) fn title_reach(window: &Window, cx: &App) -> Pixels {
+        match ui::liquid(cx) {
+            true => ui::snapped(cx.theme().metrics.title_bar, window) - ui::liquid_gap(cx),
+            false => Pixels::ZERO,
+        }
+    }
+
     /// How round each corner of the sheet the page lies on is. A corner rounds where it meets
     /// the chrome and stays square against the window's edge.
     pub fn sheet_corners(cx: &App) -> Corners<Pixels> {

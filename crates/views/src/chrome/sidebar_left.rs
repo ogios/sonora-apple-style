@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use ui::{
-    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Label, MenuItem, Panel, Picker, Pin, PinKind,
-    Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy, drop_gap, drop_into,
-    drop_marker,
+    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Glowing as _, Label, MenuItem, Panel, Picker,
+    Pin, PinKind, Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy,
+    drop_gap, drop_into, drop_marker,
 };
 
 use gpui::accesskit::Role;
@@ -67,6 +67,7 @@ pub(crate) struct SidebarLeft {
     resize: super::SidebarResize,
     library_view: Entity<crate::screens::library::LibraryView>,
     expanded: Option<Shelf>,
+    lens: panels::Lens,
     library_fold: ui::Unfold,
     pinned_open: bool,
     dropping: bool,
@@ -150,6 +151,7 @@ impl SidebarLeft {
                     false => Shelf::Streaming,
                 },
             ),
+            lens: panels::Lens::default(),
             library_fold: ui::Unfold::default(),
             pinned_open,
             dropping: false,
@@ -355,7 +357,7 @@ impl SidebarLeft {
                 .into_iter()
                 .filter(|item| !liquid || *item != Item::Search)
                 .filter(|item| !history_below || *item != Item::History)
-                .map(|item| (item, panels::control(item, slot, variant, window, cx)))
+                .map(|item| (item, self.lens.control(item, slot, variant, window, cx)))
                 .collect();
             panels::lay_out(slot, drawn, cx)
         };
@@ -440,7 +442,7 @@ impl SidebarLeft {
                         .map(|item| {
                             (
                                 item,
-                                panels::control(item, Slot::Library, variant, window, cx),
+                                self.lens.control(item, Slot::Library, variant, window, cx),
                             )
                         })
                         .collect();
@@ -455,19 +457,17 @@ impl SidebarLeft {
                 );
             }
             if history_below {
-                rows.extend(panels::control(
-                    Item::History,
-                    Slot::Sidebar,
-                    variant,
-                    window,
-                    cx,
-                ));
+                rows.extend(
+                    self.lens
+                        .control(Item::History, Slot::Sidebar, variant, window, cx),
+                );
             }
             if !Slot::ALL
                 .iter()
                 .any(|slot| panels::items(*slot, cx).contains(&Item::Settings))
                 && let Some(settings) =
-                    panels::control(Item::Settings, Slot::Sidebar, variant, window, cx)
+                    self.lens
+                        .control(Item::Settings, Slot::Sidebar, variant, window, cx)
             {
                 rows.push(settings);
             }
@@ -530,7 +530,11 @@ impl SidebarLeft {
                         }
                         navigate(Destination::Library(tab), cx);
                     }));
-                Some(panels::sidebar_link(row, active, cx))
+                Some(self.lens.link(
+                    row,
+                    active && self.settings.read(cx).sidebar_library_open(),
+                    cx,
+                ))
             });
         div()
             .flex()
@@ -586,7 +590,6 @@ impl SidebarLeft {
             .border_color(theme.foreground.opacity(0.08))
             .text_color(theme.muted_foreground)
             .cursor_pointer()
-            .hover(move |s| s.bg(theme.foreground.opacity(0.1)))
             .child(
                 svg()
                     .path(icons::path("icons/search.svg"))
@@ -595,6 +598,7 @@ impl SidebarLeft {
             )
             .child(label)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(input::OpenSearch), cx))
+            .glowed(theme.foreground.opacity(0.1))
             .into_any_element()
     }
 
@@ -646,7 +650,6 @@ impl SidebarLeft {
                     .border_1()
                     .border_color(theme.foreground.opacity(0.08))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(theme.foreground.opacity(0.12)))
                     .child(match avatar {
                         Some(url) => ui::Avatar::new(Some(url)).size(disc).into_any_element(),
                         None => div()
@@ -675,7 +678,8 @@ impl SidebarLeft {
                                     .child(detail),
                             ),
                     )
-                    .on_click(|_, _, cx| open_settings(cx)),
+                    .on_click(|_, _, cx| open_settings(cx))
+                    .glowed(theme.foreground.opacity(0.12)),
             )
             .into_any_element()
     }
@@ -1176,6 +1180,7 @@ impl Render for SidebarLeft {
         panels::animate(window, cx);
         let mut rows = self.navigation(window, cx);
         rows.extend(self.pins(window, cx));
+        let lens = self.lens.layers(window, cx);
 
         let overlaid = self.overlays();
         let rail = self.folded();
@@ -1291,6 +1296,8 @@ impl Render for SidebarLeft {
                             .child(
                                 div()
                                     .id("sidebar-navigation")
+                                    .relative()
+                                    .children(lens)
                                     .role(Role::Navigation)
                                     .flex()
                                     .flex_col()

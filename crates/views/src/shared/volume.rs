@@ -269,6 +269,7 @@ fn volume_scrubber<V: VolumeHost>(
     let theme = *cx.theme();
     let empty = theme.muted_foreground.opacity(0.3);
     Scrubber::new(slider, level)
+        .when(ui::liquid(cx), |bar| bar.thickness(1.5).thumb_scale(1.5))
         .name(t!("equalizer-status-volume"))
         .value(percent(level))
         .colors(theme.progress_bar, empty, theme.foreground)

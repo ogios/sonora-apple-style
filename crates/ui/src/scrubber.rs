@@ -1,4 +1,6 @@
+use crate::glass::liquid;
 use crate::metrics::Text;
+use crate::motion::{HoverFade, Motion, animates};
 use crate::theme::ActiveTheme as _;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,6 +16,12 @@ const TRACK: f32 = 0.5;
 const THUMB: f32 = 1.5;
 const HIT: f32 = 3.;
 const BUBBLE: f32 = 7.;
+/// How much the thumb swells while the pointer is over the track, so it reads as grabbable.
+const THUMB_GROW: f32 = 0.45;
+/// Under Liquid Glass, how much thicker the track grows while the pointer is over it, the way
+/// Apple Music's bars swell to be grabbed.
+const LINE_GROW: f32 = 0.75;
+
 /// How far the bubble stands off the track unless `lift` says otherwise.
 const LIFT: Pixels = px(12.);
 /// How far one screen reader step moves the slider, as a share of its length.
@@ -250,7 +258,7 @@ impl Styled for Scrubber {
 }
 
 impl RenderOnce for Scrubber {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pad = cx.theme().metrics.pad;
         let pin = thumb(pad);
         let reach = hit(pad);
@@ -282,7 +290,28 @@ impl RenderOnce for Scrubber {
             on_release,
         } = self;
         let line = track(pad) * thickness;
-        let dot = pin * thumb_scale;
+        // The thumb grows as the pointer comes over the track and shrinks back as it leaves.
+        let swells = liquid(cx);
+        let grow = (enabled && (animates(cx) || swells)).then(|| {
+            window.use_keyed_state((ElementId::Name(id.clone()), "thumb"), cx, |_, _| {
+                HoverFade::new(Motion::Quick.span())
+            })
+        });
+        let arrival = match &grow {
+            Some(grow) => grow.update(cx, |grow, cx| grow.level(window, cx)),
+            None => 0.,
+        };
+        let swell = match animates(cx) {
+            true => 1. + THUMB_GROW * arrival,
+            false => 1.,
+        };
+        let line = match swells {
+            true => line * (1. + LINE_GROW * arrival),
+            false => line,
+        };
+        let view = window.current_view();
+
+        let dot = pin * thumb_scale * swell;
         let knob = move |node: Div| node.size(dot).rounded_full().bg(thumb);
         let overrides = std::mem::take(base.style());
 
@@ -549,6 +578,12 @@ impl RenderOnce for Scrubber {
                     .absolute()
                     .size_full(),
             )
+            .when_some(grow, |this, grow| {
+                this.on_hover(move |hovered, _, cx| {
+                    grow.update(cx, |grow, _| grow.set(*hovered));
+                    cx.notify(view);
+                })
+            })
             .when(enabled, |this| {
                 this.cursor_pointer()
                     .on_mouse_down(MouseButton::Left, down)

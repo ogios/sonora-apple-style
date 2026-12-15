@@ -78,6 +78,10 @@ impl SidebarRight {
         sidebar
     }
 
+    pub(crate) fn tab(&self) -> SideTab {
+        self.tab
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
@@ -255,9 +259,6 @@ impl Render for SidebarRight {
         // since a cached view replays the opacity it was first painted with.
         let hidden = self.hidden(window, cx);
         let liquid = ui::liquid(cx);
-        let switch = liquid
-            && matches!(self.tab, SideTab::Lyrics | SideTab::Queue)
-            && self.settings.read(cx).lyrics_enabled();
         let dissolving = (theme.transparent || liquid) && hidden > 0.;
         let tab = match self.tab {
             SideTab::Members => self.members.clone().into_any_element(),
@@ -296,24 +297,6 @@ impl Render for SidebarRight {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .when(switch, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .justify_center()
-                                .flex_none()
-                                .py(theme.metrics.pad)
-                                .child(ui::TabBar::segmented(
-                                    "sidebar-tabs",
-                                    [
-                                        (SideTab::Queue, i18n::lookup("queue-title", None)),
-                                        (SideTab::Lyrics, i18n::lookup("lyrics-title", None)),
-                                    ],
-                                    self.tab,
-                                    cx.listener(|this, tab: &SideTab, _, cx| this.reveal(*tab, cx)),
-                                )),
-                        )
-                    })
                     .when(hidden > 0., |this| this.overflow_hidden())
                     .child(
                         div()

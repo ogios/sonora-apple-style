@@ -695,6 +695,15 @@ impl RenderOnce for Button {
             (false, true) => (theme.metrics.field, LARGE_INSET, LARGE_GAP),
             (false, false) => (theme.metrics.control, INSET, GAP),
         };
+        // Keep glass icon buttons square regardless of label padding or font size.
+        let round = theme.liquid
+            && icon.is_some()
+            && label.is_none()
+            && leading.is_none()
+            && trailing.is_none()
+            && detail.is_none()
+            && beside.is_none()
+            && aside.is_none();
         let weight = large.then_some(FontWeight::MEDIUM);
         let (hover, active) = match interactive {
             true => (palette.hover, palette.active),
@@ -871,6 +880,7 @@ impl RenderOnce for Button {
             .h(height)
             .px(padding)
             .rounded(radius)
+            .when(round, |this| this.w(height).px_0().rounded_full())
             // Mid-resize the box is narrower or wider than what it holds, so the content keeps
             // its own width from the leading edge and the box clips it as it grows, all but a
             // trailing icon, which rides the trailing edge so it stays put beside a button

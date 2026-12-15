@@ -925,6 +925,7 @@ impl Render for DetailView {
             .size_full()
             .child(
                 Page::new("detail-page", &self.scrollbar)
+                    .banner()
                     .hold()
                     .pt(inset)
                     .pb(inset)

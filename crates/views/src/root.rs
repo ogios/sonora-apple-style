@@ -393,6 +393,7 @@ impl Root {
 
         let title_bar = cx.new(TitleBar::new);
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
+            TitleBarEvent::SwitchSide(tab) => this.reveal_side(*tab, cx),
             TitleBarEvent::ToggleSidebarRight => this
                 .shells
                 .workspace
@@ -1848,6 +1849,15 @@ impl Render for Root {
         // Whether the page colour goes down under everything. The ambient field, the ground
         // fading in under an opening player and a see-through workspace each bring their own.
         let paged = !ambient && !opening && !grounded;
+        let lifted = theme.liquid && !show_sign_in && matches!(self.view, RootView::Workspace);
+        let title = self
+            .title_bar
+            .clone()
+            .cached(StyleRefinement::default().w_full().h(bar).flex_none());
+        let (inline, overlay) = match lifted {
+            true => (None, Some(title)),
+            false => (Some(title), None),
+        };
         let root = div()
             .relative()
             .flex()
@@ -1972,28 +1982,23 @@ impl Render for Root {
             .when(show_sign_in, |this| {
                 this.child(div().absolute().inset_0().child(self.login.clone()))
             })
-            // The bar only changes when it is told to, so a frame drawn for the lyrics or the
-            // progress bar replays it rather than building it again.
+            // Reserve the same height in either layout. Glass paints the controls after the
+            // sheet, so the page's own banner shows through them.
             .child(
                 div()
                     .w_full()
+                    .h(bar)
                     .flex_none()
-                    // A see-through workspace's bar paints its own ground, so it fades in with
-                    // the rest of the workspace rather than standing whole under the player
-                    // leaving.
+                    .when(lifted, |this| this.bg(ui::liquid_ground(cx)))
                     .when(hidden > 0. && grounded, |this| {
                         this.opacity(stacked(hidden, parted.background.a))
                     })
-                    .child(
-                        self.title_bar.clone().cached(
-                            StyleRefinement::default()
-                                .w_full()
-                                .h(ui::snapped(theme.metrics.title_bar, window))
-                                .flex_none(),
-                        ),
-                    ),
+                    .children(inline),
             )
-            .when(!show_sign_in, |this| this.child(shell));
+            .when(!show_sign_in, |this| this.child(shell))
+            .when_some(overlay, |this, title| {
+                this.child(div().absolute().top_0().left_0().right_0().child(title))
+            });
         // A closed menu or dialog fades out here, over everything else in the window.
         let root = root.child(ui::lingers());
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]

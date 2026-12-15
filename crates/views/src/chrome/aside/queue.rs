@@ -35,6 +35,8 @@ use crate::shared::pins::Pinned as _;
 use super::sheet::FADE;
 use super::{PanelFrame, PanelHeader};
 
+/// Extra breathing room shared by glass queue headings, tracks and scroll anchors.
+const QUEUE_AIR: Pixels = px(20.);
 const QUEUE: &str = "queue";
 /// How many text heights across the picture of whoever queued a song is.
 const ADDER_FACE: f32 = 1.4;
@@ -69,6 +71,7 @@ struct ContextMenuState {
 
 #[derive(Clone, Copy)]
 struct RowLook {
+    height: Pixels,
     playing: bool,
     drop_line: Option<Edge>,
     /// Whether the row is a song someone queued by hand, which names who did when it is known.
@@ -273,13 +276,24 @@ impl QueuePanel {
     }
 
     /// The controls that change this app's own queue, at the end of the panel's title row.
-    fn controls(&self, sections: &Sections, cx: &mut Context<Self>) -> Div {
+    fn controls(&self, sections: &Sections, glass: bool, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
-
+        let tool = |id: &'static str| {
+            let button = Button::new(id).ghost();
+            match glass {
+                true => button
+                    .size(theme.metrics.control * 1.15)
+                    .px_0()
+                    .glyph(theme.text(Text::Body) * 1.45)
+                    .rounded_full(),
+                false => button.small(),
+            }
+        };
         div()
             .flex()
             .items_center()
             .gap_1()
+            .when(glass, |this| Self::capsule(this.gap_0p5().p_0p5(), cx))
             // Only where a station exists to keep the queue going, and never under an internet
             // radio station, which has no end for it to follow.
             .when(
@@ -291,9 +305,7 @@ impl QueuePanel {
                     && !self.playback.read(cx).listen_mode().live(),
                 |this| {
                     this.child(
-                        Button::new("toggle-radio")
-                            .ghost()
-                            .small()
+                        tool("toggle-radio")
                             .icon("icons/radio.svg")
                             .tooltip("queue-radio")
                             .aria_toggled(Toggled::from(self.playback.read(cx).suggesting()))
@@ -310,10 +322,11 @@ impl QueuePanel {
                 },
             )
             .child(
-                Button::new("reset-queue")
-                    .ghost()
-                    .small()
-                    .label(t!("queue-reset"))
+                tool("reset-queue")
+                    .map(|button| match glass {
+                        true => button.icon("icons/undo-2.svg").tooltip("queue-reset"),
+                        false => button.label(t!("queue-reset")),
+                    })
                     .tint(theme.muted_foreground)
                     .disabled(!self.queue.read(cx).reordered())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -321,16 +334,72 @@ impl QueuePanel {
                     })),
             )
             .child(
-                Button::new("clear-queue")
-                    .ghost()
-                    .small()
-                    .label(t!("queue-clear"))
+                tool("clear-queue")
+                    .map(|button| match glass {
+                        true => button.icon("icons/trash-2.svg").tooltip("queue-clear"),
+                        false => button.label(t!("queue-clear")),
+                    })
                     .tint(theme.muted_foreground)
                     .disabled(sections.upcoming == 0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue.update(cx, |queue, cx| queue.clear_upcoming(cx));
                     })),
             )
+    }
+
+    /// Matching translucent surfaces for the queue tools and remaining count.
+    fn capsule(row: Div, cx: &App) -> Div {
+        let ink = cx.theme().foreground;
+        row.rounded_full()
+            .bg(ink.opacity(0.06))
+            .border_1()
+            .border_color(ink.opacity(0.08))
+    }
+
+    /// Count the current track and everything still to play, excluding history and headings.
+    fn header(
+        &self,
+        sections: &Sections,
+        remote: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let glass = self.panel.titled
+            && ui::liquid(cx)
+            && Sonora::global(cx).settings.read(cx).lyrics_enabled();
+        let controls = (!remote).then(|| self.controls(sections, glass, cx));
+        if !glass {
+            return PanelHeader::new("queue-title")
+                .titled(self.panel.titled)
+                .when_some(controls, PanelHeader::controls)
+                .into_any_element();
+        }
+        let theme = *cx.theme();
+        let pad = theme.metrics.pad;
+        let count = usize::from(sections.current) + sections.upcoming;
+        let label = t!("queue-items", count = count);
+        let needed =
+            ui::text_width(label.clone(), window) + pad * 8. + theme.metrics.control * 3.45;
+        let label = match !remote && needed > Chrome::reserved_right(cx) {
+            true => SharedString::from(count.to_string()),
+            false => label,
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(snapped(theme.metrics.header + pad * 1.5, window))
+            .px(pad * 1.5)
+            .children(controls)
+            .child(div().flex_1())
+            .child(
+                Self::capsule(div().flex_none().px(pad * 1.5).py(pad / 2.), cx)
+                    .text_size(theme.text(Text::Small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label),
+            )
+            .into_any_element()
     }
 
     /// The upcoming occurrence ids in the order the queue lists them.
@@ -526,6 +595,14 @@ impl QueuePanel {
             .update(cx, |playback, cx| playback.remove_queued(&uid, cx));
     }
 
+    fn row_height(cx: &App) -> Pixels {
+        let height = cx.theme().metrics.list_row;
+        match ui::liquid(cx) {
+            true => height + QUEUE_AIR,
+            false => height,
+        }
+    }
+
     fn row(
         track: Track,
         index: usize,
@@ -582,6 +659,16 @@ impl QueuePanel {
             SharedString::from(format!("queue-track-{key}")),
             SharedString::from(track.name.clone()),
         )
+        .when(ui::liquid(cx), |card| {
+            let art = look.height * 0.66;
+            card.art(art)
+                .art_radius((art * 0.3).min(ui::liquid_radius(cx)))
+                .h(look.height)
+                .py_0()
+                .px(theme.metrics.pad * 1.25)
+                .size(Text::Body)
+                .weight(FontWeight::SEMIBOLD)
+        })
         .aria_description(about)
         .cover(track.cover.as_deref().map(str::to_owned))
         // A row with nothing under its title, as a radio station's is, keeps it centred
@@ -751,6 +838,8 @@ impl QueuePanel {
                             .flex_none()
                             .text_size(theme.text(Text::Small))
                             .text_color(theme.muted_foreground)
+                            .w(theme.text(Text::Small) * 1.8)
+                            .text_right()
                             .child(place.to_string()),
                     )
             })
@@ -845,7 +934,7 @@ impl QueuePanel {
     /// the now-playing heading. A queue without history stays at the top. gpui clamps the
     /// offset when it lays the list out, so a queue too short to scroll stays where it fits.
     fn pinned_offset(index: usize, window: &Window, cx: &App) -> Pixels {
-        let row = snapped(cx.theme().metrics.list_row, window);
+        let row = snapped(Self::row_height(cx), window);
         row * index.saturating_sub(2) as f32
     }
 
@@ -917,7 +1006,7 @@ impl QueuePanel {
         let past_group = self.past_picked_pins(cx);
         // A uniform list only draws rows inside its padding, so the space under a see-through
         // player bar is made of blank rows, which keeps the songs scrolling under it drawn.
-        let under = (self.panel.bottom(cx) / cx.theme().metrics.list_row).ceil() as usize;
+        let under = (self.panel.bottom(cx) / Self::row_height(cx)).ceil() as usize;
 
         uniform_list(
             "queue-rows",
@@ -927,10 +1016,11 @@ impl QueuePanel {
                 let near = (range.start.saturating_sub(reach)..range.start)
                     .chain(range.end..(range.end + reach).min(sections.len()));
                 let revision = listing.revision(cx);
+                let height = snapped(Self::row_height(cx), window);
                 let row = |index, cx: &mut Context<Self>| match sections.slot(index) {
                     None => div().into_any_element(),
                     Some(Slot::Header(key)) => {
-                        let label = section_label(key, cx);
+                        let label = section_label(key, cx).h(height);
                         match (key, from.clone()) {
                             ("queue-now-playing", Some((name, place))) => label
                                 .w_full()
@@ -964,6 +1054,7 @@ impl QueuePanel {
                             _ => None,
                         };
                         let look = RowLook {
+                            height,
                             playing: audible && position == QueuePosition::Current,
                             drop_line,
                             queued: sections.kind(position) == Some(state::QueueKind::Queued),
@@ -1035,7 +1126,7 @@ impl Render for QueuePanel {
             self.pin(&sections, window, cx);
         }
 
-        let controls = (!remote).then(|| self.controls(&sections, cx));
+        let header = self.header(&sections, remote, window, cx);
         div()
             .flex()
             .flex_col()
@@ -1087,11 +1178,7 @@ impl Render for QueuePanel {
                     }
                 }),
             )
-            .child(
-                PanelHeader::new("queue-title")
-                    .titled(self.panel.titled)
-                    .when_some(controls, PanelHeader::controls),
-            )
+            .child(header)
             .child(
                 div()
                     .id("queue-drop")

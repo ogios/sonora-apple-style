@@ -1366,7 +1366,11 @@ impl Render for ArtistView {
             false => Pixels::ZERO,
         };
         let rise = snapped(rise, window);
-        let banner = self.banner(inset, margin, inset + rise + cover, inset + rise, cx);
+        let reach = crate::chrome::Chrome::title_reach(window, cx);
+        let hero = inset + reach + rise;
+        let banner = self
+            .banner(inset, margin, hero + cover, hero, cx)
+            .map(|banner| banner.top(-inset - reach));
         let tracks = match (silent, self.mode) {
             (true, _) => None,
             (false, Mode::Grid) => Some(match latest {
@@ -1388,9 +1392,10 @@ impl Render for ArtistView {
         let rails = self.recommended(cx);
         let page = Scroller::new("artist-page", &self.scrollbar)
             .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
-            .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
+            .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right + reach)
+            .when(reach > Pixels::ZERO, |page| page.fade_scrolled(reach))
             .px(inset)
-            .pt(inset)
+            .pt(inset + reach)
             .pb(inset)
             .on_scroll(cx.listener(Self::release_scroll))
             .child(
@@ -1427,7 +1432,7 @@ impl Render for ArtistView {
         div()
             .relative()
             .size_full()
-            .child(page)
+            .child(div().absolute().inset_0().top(-reach).child(page))
             .when_some(track_menu, |this, menu| this.child(menu))
             .children(self.about_dialog(cx))
             .children(self.favorites_dialog(window, cx))

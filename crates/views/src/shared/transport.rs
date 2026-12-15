@@ -95,6 +95,11 @@ impl Transport {
         }
     }
 
+    /// Width of the glass transport, including the larger play button and four gaps.
+    pub(crate) fn roomy_width(window: &Window, cx: &App) -> gpui::Pixels {
+        cx.theme().metrics.control * 1.15 * 5.3 + window.rem_size() * 2.
+    }
+
     pub(crate) fn big(mut self, big: bool) -> Self {
         self.big = big;
         self
@@ -117,8 +122,8 @@ impl RenderOnce for Transport {
         let side = |button: Button| {
             button.when(big && ui::liquid(cx), |button| {
                 button
-                    .glyph(cx.theme().text(ui::Text::Body) * 1.4)
-                    .size(cx.theme().metrics.control)
+                    .glyph(cx.theme().text(ui::Text::Body) * 1.45)
+                    .size(cx.theme().metrics.control * 1.15)
                     .px_0()
             })
         };
@@ -127,9 +132,6 @@ impl RenderOnce for Transport {
             .flex()
             .items_center()
             .gap_2()
-            .when(big && ui::liquid(cx), |this| {
-                this.gap(cx.theme().metrics.pad * 1.5)
-            })
             .child(side(shuffle(playback, frosted, cx)))
             .child(side(previous(playback, frosted, waiting.as_ref(), cx)))
             .child(toggle(playback, big, frosted, waiting.as_ref(), cx))
@@ -192,8 +194,8 @@ fn toggle(
         .when(!big, Button::small)
         .when(big && ui::liquid(cx), |button| {
             button
-                .glyph(cx.theme().text(ui::Text::Body) * 1.7)
-                .size(cx.theme().metrics.control * 1.25)
+                .glyph(cx.theme().text(ui::Text::Body) * 1.85)
+                .size(cx.theme().metrics.control * 1.15 * 1.3)
                 .px_0()
         })
         .icon(icon)

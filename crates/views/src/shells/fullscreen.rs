@@ -1603,6 +1603,7 @@ impl Shell for FullscreenView {
             navigation: false,
             sidebar_open: false,
             sidebar_right: None,
+            side_tab: None,
             border: false,
             sheet: false,
             content: None,

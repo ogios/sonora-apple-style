@@ -37,6 +37,7 @@ pub(crate) struct Page {
     side: Pixels,
     /// Whether the side padding sits on whole pixels.
     snapped: bool,
+    banner: bool,
     parts: Vec<Part>,
     /// The table the page keeps in step, and its place among the page's children.
     table: Option<(usize, Box<dyn Listing>)>,
@@ -69,9 +70,16 @@ impl Page {
             bar: bar.clone(),
             side: Pixels::ZERO,
             snapped: false,
+            banner: false,
             parts: Vec::new(),
             table: None,
         }
+    }
+
+    /// Let a stage paint behind the glass title bar without moving its hero.
+    pub(crate) fn banner(mut self) -> Self {
+        self.banner = true;
+        self
     }
 
     /// Keeps what is at the top of the page in place when the page changes width. See
@@ -206,7 +214,11 @@ impl ParentElement for Page {
 impl RenderOnce for Page {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let framed = Self::framed(window, cx);
-        let lead = self.lead(window);
+        let reach = match self.banner {
+            true => Chrome::title_reach(window, cx),
+            false => Pixels::ZERO,
+        };
+        let lead = self.lead(window) + reach;
         let top = match &self.table {
             Some((place, table)) => {
                 table.set_width(Self::table_width(window, cx), cx);
@@ -235,14 +247,25 @@ impl RenderOnce for Page {
         let scroller = self
             .scroller
             .bottom_inset(Chrome::track_bottom(cx))
-            .top_inset(top)
+            .top_inset(top + reach)
+            .when(reach > Pixels::ZERO, |this| {
+                this.pt(lead).fade_scrolled(reach)
+            })
             .children(parts);
 
         let sides = match self.snapped {
             true => Chrome::snapped_sides(self.side, window, cx),
             false => Chrome::sides(self.side, window, cx),
         };
-        sides.pad(scroller)
+        let scroller = sides.pad(scroller);
+        match reach > Pixels::ZERO {
+            true => div()
+                .relative()
+                .size_full()
+                .child(div().absolute().inset_0().top(-reach).child(scroller))
+                .into_any_element(),
+            false => scroller.into_any_element(),
+        }
     }
 }
 

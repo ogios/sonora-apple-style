@@ -930,6 +930,7 @@ impl Render for SongView {
             .size_full()
             .child(
                 Page::new("song-page", &self.scrollbar)
+                    .banner()
                     .hold()
                     .pt(inset)
                     .pb(inset)

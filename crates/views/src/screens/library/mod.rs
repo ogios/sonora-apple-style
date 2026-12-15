@@ -1352,6 +1352,7 @@ impl Render for LibraryView {
                 // its top edge
                 let header = section.listing();
                 let page = Page::new("library-page", &self.scrollbar)
+                    .when(header, Page::banner)
                     .when(header || Page::framed(window, cx), |page| page.pt(inset))
                     .pb(inset)
                     .when(header, |page| {

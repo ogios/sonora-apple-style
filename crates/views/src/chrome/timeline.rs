@@ -279,7 +279,7 @@ impl Render for Timeline {
                     flush + (1. - flush) * spread,
                 )
             }
-            None if ui::liquid(cx) => (1.5, theme.foreground, 1.),
+            None if ui::liquid(cx) => (1.5, theme.foreground, 1.5),
             None => (1., theme.foreground, 1.),
         };
         // In a low row the bubble's bottom meets the thumb's top, as low as it goes without
