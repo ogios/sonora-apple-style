@@ -11,39 +11,6 @@ const TRAIL: SpringConfig = SpringConfig::new(330., 30., 1.);
 /// How close to its target, in pixels, an edge of the lens counts as arrived.
 const EPSILON: f32 = 0.25;
 
-/// Where an element was laid out on the last frame, in window coordinates. The render that
-/// reads it and the `mark` canvas that records it share one cell.
-#[derive(Default)]
-struct Mark(Rc<Cell<Option<Bounds<Pixels>>>>);
-
-impl Mark {
-    fn get(&self) -> Option<Bounds<Pixels>> {
-        self.0.get()
-    }
-
-    /// Forgets the bounds, for an entry that is no longer drawn.
-    fn clear(&self) {
-        self.0.set(None);
-    }
-}
-
-/// An invisible element that fills its `relative` parent and records the parent's bounds into
-/// `mark` each time it is laid out. A change asks for one more frame, so whatever was drawn
-/// from the old bounds catches up on the next.
-fn mark(mark: &Mark) -> impl IntoElement + use<> {
-    let slot = mark.0.clone();
-    canvas(
-        move |bounds, window, _| {
-            if slot.replace(Some(bounds)) != Some(bounds) {
-                window.request_animation_frame();
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0()
-}
-
 /// The leading edge stretches ahead while the opposite edge catches up.
 struct Edge {
     position: Sprung,
@@ -75,9 +42,8 @@ impl Edge {
 
 /// One selection behind the entire sidebar, outside the library's folding clip.
 pub(crate) struct Lens {
-    frame: Mark,
-    entry: Mark,
-    selected: Cell<bool>,
+    entry: Rc<Cell<Option<Bounds<Pixels>>>>,
+    target: Rc<Cell<Option<Bounds<Pixels>>>>,
     edges: Option<[Edge; 4]>,
     fade: HoverFade,
 }
@@ -85,9 +51,8 @@ pub(crate) struct Lens {
 impl Default for Lens {
     fn default() -> Self {
         Self {
-            frame: Mark::default(),
-            entry: Mark::default(),
-            selected: Cell::default(),
+            entry: Rc::default(),
+            target: Rc::default(),
             edges: None,
             fade: HoverFade::new(Motion::Base.span()),
         }
@@ -101,10 +66,7 @@ impl Lens {
             .relative()
             .flex_none()
             .w_full()
-            .when(active, |row| {
-                self.selected.set(true);
-                row.child(mark(&self.entry))
-            })
+            .when(active, |row| row.child(self.mark()))
             .child(button.when(active, |button| {
                 button
                     .lit(false, cx.theme().sidebar_accent)
@@ -113,31 +75,45 @@ impl Lens {
             .into_any_element()
     }
 
-    /// Draw before the rows so the moving glass never covers labels or intercepts clicks.
-    pub(crate) fn layers(&mut self, window: &mut Window, cx: &App) -> Vec<AnyElement> {
-        if !ui::liquid(cx) {
-            if self.edges.is_some() {
-                *self = Self::default();
-            }
-            return Vec::new();
-        }
-        let mut layers = vec![mark(&self.frame).into_any_element()];
-        if let Some(pill) = self.pill(window, cx) {
-            layers.push(pill.into_any_element());
-        }
-        layers
+    /// Navigation buttons and visible deck rows report to the same moving glass.
+    pub(crate) fn mark(&self) -> impl IntoElement + use<> {
+        let entry = self.entry.clone();
+        canvas(move |bounds, _, _| entry.set(Some(bounds)), |_, _, _, _| {})
+            .absolute()
+            .inset_0()
     }
 
-    fn pill(&mut self, window: &mut Window, cx: &App) -> Option<Div> {
-        let selected = self.selected.replace(false);
-        if !selected {
-            self.entry.clear();
+    /// The deck builds pins during prepaint. Measure the column after all rows so
+    /// scrolling a pin out of view clears its target, but switching rows never does.
+    pub(crate) fn measure(&self) -> impl IntoElement + use<> {
+        let entry = self.entry.clone();
+        let target = self.target.clone();
+        canvas(
+            move |frame, window, _| {
+                let next = entry.take().map(|row| Bounds {
+                    origin: row.origin - frame.origin,
+                    size: row.size,
+                });
+                if target.replace(next) != next {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Draw behind the rows so the glass cannot cover labels or intercept clicks.
+    pub(crate) fn pill(&mut self, window: &mut Window, cx: &App) -> Option<Div> {
+        if !ui::liquid(cx) {
+            if self.edges.is_some() || self.target.get().is_some() {
+                *self = Self::default();
+            }
+            return None;
         }
-        if let (Some(entry), Some(frame)) = (self.entry.get(), self.frame.get()) {
-            let bounds = Bounds {
-                origin: entry.origin - frame.origin,
-                size: entry.size,
-            };
+        let target = self.target.get();
+        if let Some(bounds) = target {
             let targets =
                 [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from);
             let edges = self.edges.get_or_insert_with(|| targets.map(Edge::new));
@@ -146,7 +122,7 @@ impl Lens {
             }
         }
         let edges = self.edges.as_ref()?;
-        self.fade.set(selected);
+        self.fade.set(target.is_some());
         let opacity = self.fade.level(window, cx);
         if opacity <= 0. {
             return None;

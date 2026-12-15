@@ -951,6 +951,7 @@ impl SidebarLeft {
             ..Track::default()
         });
         let active = station.is_none() && destination == self.trail.read(cx).current();
+        let sliding = active && ui::liquid(cx) && !self.folded();
         let opened = pin.clone();
         let target = pin.clone();
         let aimed = self.drop_into.as_ref() == Some(&pin);
@@ -1014,8 +1015,9 @@ impl SidebarLeft {
                 false => theme.muted_foreground,
             })
             .meta(caption(pin.kind.key(), marked, cx))
-            .glass_row()
-            .lit(active && !aimed, accent)
+            .when_else(sliding, Card::flat, |card| {
+                card.glass_row().lit(active && !aimed, accent)
+            })
             .chosen(aimed)
             // A folded row is only its cover, which opens the page, so a station there takes
             // over the play control the cover drops: a tuned one pauses or stops.
@@ -1074,6 +1076,7 @@ impl SidebarLeft {
             .flex_none()
             .w_full()
             .min_w_0()
+            .when(sliding, |row| row.child(self.lens.mark()))
             .child(card)
             .when_some(edge, |this, edge| this.child(drop_marker(edge, cx)))
             .into_any_element()
@@ -1181,7 +1184,7 @@ impl Render for SidebarLeft {
         panels::animate(window, cx);
         let mut rows = self.navigation(window, cx);
         rows.extend(self.pins(window, cx));
-        let lens = self.lens.layers(window, cx);
+        let lens = self.lens.pill(window, cx);
 
         let overlaid = self.overlays();
         let rail = self.folded();
@@ -1318,7 +1321,10 @@ impl Render for SidebarLeft {
                                     // button that floats over the bottom.
                                     .pb(ui::perch_room(cx))
                                     .when(opacity < 1., |column| column.opacity(opacity))
-                                    .children(rows),
+                                    .children(rows)
+                                    .when(ui::liquid(cx), |column| {
+                                        column.child(self.lens.measure())
+                                    }),
                             ),
                     )
                     .children(perch.map(|perch| super::Chrome::sidebar_perch(perch, cx))),
