@@ -7,6 +7,9 @@ This recipe compiles this checkout, including uncommitted and untracked source c
 It never downloads an upstream Sonora release or resets the checkout. Keep it inside this
 repository; it is not a standalone AUR recipe. Do not edit sources during a build.
 
+The package uses the [tuned GPUI renderer](../../docs/tuned-gpui.md) with Vulkan-first
+startup and smaller blur buffers. The workspace lockfile stays untouched.
+
 Install Arch's build tools once:
 
 ```sh

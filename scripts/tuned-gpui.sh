@@ -10,11 +10,17 @@ grep -q "^gpui = .*rev = \"$rev\"" Cargo.toml || {
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/vendor/gpui"
-if ! git -C vendor/gpui cat-file -e "$rev^{commit}" 2>/dev/null; then
-    git clone --no-checkout https://github.com/sonorahq/gpui "$work/source"
+# A locked fetch already supplies the pinned checkout for offline package builds.
+source_dir=
+for repo in vendor/gpui "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/gpui-*/"${rev:0:7}"; do
+    if git -C "$repo" cat-file -e "$rev^{commit}" 2>/dev/null; then
+        source_dir=$repo
+        break
+    fi
+done
+if [[ -z $source_dir ]]; then
     source_dir=$work/source
-else
-    source_dir=vendor/gpui
+    git clone --no-checkout https://github.com/sonorahq/gpui "$source_dir"
 fi
 git -C "$source_dir" archive "$rev" | tar -x -C "$work/vendor/gpui"
 git -C "$work/vendor/gpui" apply "$PWD/scripts/gpui-renderer.patch"

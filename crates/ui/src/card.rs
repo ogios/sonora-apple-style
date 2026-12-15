@@ -59,6 +59,8 @@ pub struct Card {
     weight: Option<FontWeight>,
     meta: Option<AnyElement>,
     bare: bool,
+    prefix: Option<AnyElement>,
+    glass_row: bool,
     trailing: Option<AnyElement>,
     cover: Option<String>,
     fallback: Option<SharedString>,
@@ -115,6 +117,8 @@ impl Card {
             weight: None,
             meta: None,
             bare: false,
+            prefix: None,
+            glass_row: false,
             trailing: None,
             cover: None,
             fallback: None,
@@ -355,6 +359,18 @@ impl Card {
         self
     }
 
+    /// Places a marker before the artwork inside the same hit and hover area.
+    pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
+        self.prefix = Some(prefix.into_any_element());
+        self
+    }
+
+    /// Use a glass lens for hover and selection without changing the row's size.
+    pub fn glass_row(mut self) -> Self {
+        self.glass_row = true;
+        self
+    }
+
     pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
         self.trailing = Some(trailing.into_any_element());
         self
@@ -443,6 +459,8 @@ impl RenderOnce for Card {
             weight,
             meta,
             bare,
+            prefix,
+            glass_row,
             trailing,
             cover,
             fallback,
@@ -771,6 +789,19 @@ impl RenderOnce for Card {
                 .child(meta),
         });
 
+        let heard = ahead.map(|ahead| {
+            Box::new(move |hovered: &bool, _: &mut Window, cx: &mut App| ahead(*hovered, cx))
+                as Box<dyn Fn(&bool, &mut Window, &mut App)>
+        });
+        let lit = lit.is_some_and(|(lit, _)| lit);
+        let (base, level) = match glow_color {
+            Some(_) => base.glow_level_hearing(&id, lit, 1., heard, window, cx),
+            None => (
+                base.when_some(heard, |base, heard| base.on_hover(heard)),
+                0.,
+            ),
+        };
+        let glass = glass_row && theme.liquid;
         let pressable = press.is_some();
         let card = base
             // A card that opens something reads as one button named for its
@@ -815,7 +846,14 @@ impl RenderOnce for Card {
                 this.justify_center()
                     .tip_label(name_tip.clone(), Perch::Trailing)
             })
-            .when(chosen, |this| this.bg(theme.table_active))
+            .when(chosen && !glass, |this| this.bg(theme.table_active))
+            .when(glass && (chosen || level > 0.), |this| {
+                this.relative().child(
+                    crate::liquid_pill(div().absolute().inset_0(), cx)
+                        .rounded(crate::liquid_radius(cx))
+                        .opacity(if chosen { 1. } else { level }),
+                )
+            })
             .when_some(hovered.filter(|_| !chosen), |this, style| {
                 this.hover(move |_| style)
             })
@@ -830,6 +868,7 @@ impl RenderOnce for Card {
                     menu(event, window, cx);
                 })
             })
+            .children(prefix)
             .child(match drag_start.clone() {
                 Some(drag_start) => div()
                     .flex_none()
@@ -920,22 +959,13 @@ impl RenderOnce for Card {
             false => card,
         };
         card.style().refine(&overrides);
-        let heard = ahead.map(|ahead| {
-            Box::new(move |hovered: &bool, _: &mut Window, cx: &mut App| ahead(*hovered, cx))
-                as Box<dyn Fn(&bool, &mut Window, &mut App)>
-        });
-        let Some(fill) = glow_color else {
-            return match heard {
-                Some(heard) => card.on_hover(heard),
-                None => card,
-            };
+        let Some(fill) = glow_color.filter(|_| !glass) else {
+            return card;
         };
         let rest = solid_fill(&overrides);
         // A card with a fill of its own tints it under the pointer rather than trading it for
         // the translucent hover colour.
         let fill = rest.map_or(fill, |rest| rest.blend(fill));
-        let lit = lit.is_some_and(|(lit, _)| lit);
-        let (card, level) = card.glow_level_hearing(&id, lit, 1., heard, window, cx);
         match glow_fill(rest, fill, level) {
             Some(color) => card.bg(color),
             None => card,

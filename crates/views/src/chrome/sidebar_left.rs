@@ -1014,6 +1014,7 @@ impl SidebarLeft {
                 false => theme.muted_foreground,
             })
             .meta(caption(pin.kind.key(), marked, cx))
+            .glass_row()
             .lit(active && !aimed, accent)
             .chosen(aimed)
             // A folded row is only its cover, which opens the page, so a station there takes

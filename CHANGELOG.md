@@ -78,6 +78,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Keep the glass player inside the page with larger controls.
 - Keep glass icon buttons circular and selected tabs outlined.
+- Slide the selection between scrollable settings tabs.
+- Highlight whole queue rows and outline pinned items on hover.
 - Extend page banners behind glass navigation controls.
 - Restore queue tabs, icon controls and remaining track count.
 - Expand Liquid Glass seek and volume sliders on hover.

@@ -7,7 +7,8 @@ scripts/tuned-gpui.sh check -p sonora
 scripts/tuned-gpui.sh run -p sonora --release
 ```
 
-The wrapper extracts the pinned revision from `vendor/gpui` or clones the
+The Arch local package uses this renderer by default. The wrapper extracts the
+pinned revision from `vendor/gpui` or Cargo’s Git checkout, or clones the
 upstream repository, applies `scripts/gpui-renderer.patch` to a temporary
 copy, and uses a private manifest and lockfile. Cargo keeps build artifacts
 in `target` or `$CARGO_TARGET_DIR`. The first argument is the Cargo command.

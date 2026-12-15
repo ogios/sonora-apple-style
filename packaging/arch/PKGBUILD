@@ -45,7 +45,7 @@ prepare() {
 build() {
   cd "${_worktree}"
   RUSTFLAGS='-C target-cpu=native -C link-arg=-fuse-ld=mold' \
-    cargo rustc --frozen --release --package sonora --bin sonora --target "${_target}" \
+    scripts/tuned-gpui.sh rustc --offline --release --package sonora --bin sonora --target "${_target}" \
       -- -C link-arg=-Wl,-z,pack-relative-relocs
 }
 

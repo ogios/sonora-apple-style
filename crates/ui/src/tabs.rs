@@ -353,7 +353,16 @@ impl RenderOnce for TabBar {
         let row = div()
             .when_some(lens.as_ref(), |row, (bounds, _)| {
                 let slot = bounds.clone();
-                row.on_children_prepainted(move |children, window, _| {
+                // A tracked row stores child bounds in the scroll handle instead of
+                // passing them to the prepaint listener.
+                let scroll = rails.as_ref().map(|rails| rails.scroll.clone());
+                let count = items.len();
+                row.on_children_prepainted(move |mut children, window, _| {
+                    if let Some(scroll) = &scroll {
+                        children = (0..count)
+                            .filter_map(|i| scroll.bounds_for_item(i))
+                            .collect();
+                    }
                     let mut previous = slot.borrow_mut();
                     if previous.as_slice() != children {
                         *previous = children;
@@ -599,5 +608,65 @@ impl RenderOnce for Tabs {
 
         tabs.style().refine(&overrides);
         tabs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Theme;
+    use gpui::{Context, TestAppContext};
+
+    struct Choices(usize);
+
+    impl Render for Choices {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            TabBar::new("choices")
+                .max_w_full()
+                .reveal(Some(self.0))
+                .items(["One", "Two"].into_iter().enumerate().map(|(i, label)| {
+                    Button::new(label)
+                        .label(label)
+                        .ghost()
+                        .selected(self.0 == i)
+                }))
+        }
+    }
+
+    #[gpui::test]
+    async fn scrollable_tab_lens_starts_at_previous_selection(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut theme = Theme::dark();
+            theme.liquid = true;
+            cx.set_global(theme);
+            cx.set_reduce_motion(false);
+        });
+        let (choices, cx) = cx.add_window_view(|_, _| Choices(0));
+        cx.update(|window, cx| {
+            let draw = |window: &mut Window, cx: &mut App| {
+                window.draw(cx).clear(cx);
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| q.border_color.a > 0.)
+                    .min_by(|a, b| a.bounds.size.width.0.total_cmp(&b.bounds.size.width.0))
+                    .expect("selection rim")
+                    .bounds
+                    .origin
+                    .x
+            };
+            // Lay out the rail, then let the spring settle on the first tab.
+            draw(window, cx);
+            let first = draw(window, cx);
+            choices.update(cx, |choices, cx| {
+                choices.0 = 1;
+                cx.notify();
+            });
+            let start = draw(window, cx);
+            cx.set_reduce_motion(true);
+            let end = draw(window, cx);
+            assert_eq!(start, first);
+            assert!(end > start);
+        });
     }
 }
