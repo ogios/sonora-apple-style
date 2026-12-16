@@ -76,6 +76,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Release unused memory after closing to the tray on Linux.
 - Prevent large Wayland windows from flashing transparent after scrolling.
 - Keep the glass player inside the page with larger controls.
 - Keep glass icon buttons circular and selected tabs outlined.

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::App;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-use gpui::{AppContext as _, Context, Entity, Global, Task};
+use gpui::{AppContext as _, Context, Task};
 use state::Sonora;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::time::Instant;
@@ -10,7 +10,7 @@ use std::time::Instant;
 /// How often the footprint is logged under debug logging.
 const INTERVAL: Duration = Duration::from_secs(10);
 
-/// Waits for page transitions to release their outgoing views before returning free pages.
+/// Lets outgoing views and closed windows release their allocations before returning free pages.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const TRIM_IDLE: Duration = Duration::from_secs(2);
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -21,27 +21,34 @@ const TRIM_INTERVAL: Duration = Duration::from_secs(10);
 struct Reclaimer {
     pruned: u64,
     last_trim: Option<Instant>,
+    trim_with_window: bool,
     task: Option<Task<()>>,
 }
 
-/// Keeps the reclamation entity alive for the application lifetime.
+/// A window reopened during the delay only cancels work requested by closing it.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-struct ReclaimerGlobal {
-    _entity: Entity<Reclaimer>,
+enum Trim {
+    Idle,
+    InTray,
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-impl Global for ReclaimerGlobal {}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl Reclaimer {
-    fn schedule(&mut self, cx: &mut Context<Self>) {
+    fn schedule(&mut self, when: Trim, cx: &mut Context<Self>) {
+        // A close may coalesce with an earlier navigation or sign-out request.
+        self.trim_with_window |= matches!(when, Trim::Idle);
         let interval = self.last_trim.map_or(Duration::ZERO, |last| {
             TRIM_INTERVAL.saturating_sub(last.elapsed())
         });
         let wait = TRIM_IDLE.max(interval);
         self.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
+            let should_trim = this.update(cx, |this, cx| {
+                std::mem::take(&mut this.trim_with_window) || cx.windows().is_empty()
+            });
+            if !should_trim.unwrap_or(false) {
+                return;
+            }
             cx.background_executor()
                 .spawn(async {
                     // glibc returns free whole pages without moving live allocations.
@@ -98,23 +105,29 @@ fn install_reclaimer(cx: &mut App) {
             let pruned = navigation.read(cx).pruned();
             if this.pruned != pruned {
                 this.pruned = pruned;
-                this.schedule(cx);
+                this.schedule(Trim::Idle, cx);
             }
         })
         .detach();
         cx.subscribe(&session, |this, _, event, cx| {
             if matches!(event, state::SessionEvent::SignedOut) {
-                this.schedule(cx);
+                this.schedule(Trim::Idle, cx);
             }
         })
         .detach();
         Reclaimer {
             pruned: navigation.read(cx).pruned(),
             last_trim: None,
+            trim_with_window: false,
             task: None,
         }
     });
-    cx.set_global(ReclaimerGlobal { _entity: reclaimer });
+    cx.on_window_closed(move |cx, _| {
+        if cx.windows().is_empty() {
+            reclaimer.update(cx, |this, cx| this.schedule(Trim::InTray, cx));
+        }
+    })
+    .detach();
 }
 
 fn report(probed: (Footprint, Option<usize>), cx: &mut App) {
