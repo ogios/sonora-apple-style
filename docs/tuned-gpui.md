@@ -19,6 +19,11 @@ mappings, tries Vulkan before GL and limits scratch textures for blurred
 layers. Both dual-source and two-pass backdrop composition sample the same
 half-resolution pyramid. Active and inactive frame limits are independent.
 
+Keep GPUI's default frame latency at every window size. Reducing it from
+two to one above 24 MiB per image left only two swapchain images on
+NVIDIA Wayland. On Niri, the window could briefly disappear when the
+scrollbar faded out.
+
 To refresh after a GPUI update, rebase the renderer changes in `vendor/gpui`
 onto the new pinned revision, run `cargo fmt --all --check`, `cargo clippy`
 and `cargo test -p gpui_renderer_wgpu` there, then update `rev` in the

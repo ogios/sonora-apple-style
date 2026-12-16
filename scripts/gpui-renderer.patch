@@ -420,7 +420,7 @@ index 385418d..dcd2201 100644
              backend_options: wgpu::BackendOptions::default(),
              memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
 diff --git a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
-index 87ef7e8..ac4d0cc 100644
+index 87ef7e8..5815da8 100644
 --- a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
 @@ -26,6 +26,9 @@ use web_time::Instant;
@@ -579,24 +579,7 @@ index 87ef7e8..ac4d0cc 100644
  
          let atlas = Arc::new(WgpuAtlas::from_context(context));
  
-@@ -1118,7 +1104,7 @@ impl WgpuRenderer {
-         // `WgpuRendererCore::software`.
-         let copied = adapter.get_info().device_type == wgpu::DeviceType::Cpu
-             && surface_caps.usages.contains(wgpu::TextureUsages::COPY_DST);
--        let surface_config = wgpu::SurfaceConfiguration {
-+        let mut surface_config = wgpu::SurfaceConfiguration {
-             usage: match copied {
-                 true => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
-                 false => wgpu::TextureUsages::RENDER_ATTACHMENT,
-@@ -1136,6 +1122,7 @@ impl WgpuRenderer {
-             view_formats: vec![],
-         };
- 
-+        tune_frame_latency(&mut surface_config);
-         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
-     }
- 
-@@ -1465,59 +1452,74 @@ impl WgpuRendererCore {
+@@ -1465,59 +1451,74 @@ impl WgpuRendererCore {
              write_mask: wgpu::ColorWrites::ALL,
          };
  
@@ -717,7 +700,7 @@ index 87ef7e8..ac4d0cc 100644
          };
  
          // A backdrop mixes the blurred copy into what it covers instead of laying it over, since
-@@ -2064,7 +2066,7 @@ impl WgpuRendererCore {
+@@ -2064,7 +2065,7 @@ impl WgpuRendererCore {
          Ok(target)
      }
  
@@ -726,7 +709,7 @@ index 87ef7e8..ac4d0cc 100644
      /// is a layer nothing reads again, so the blur writes its result back into it rather than
      /// into a full-size target of its own.
      fn blur_source(
-@@ -2106,11 +2108,14 @@ impl WgpuRendererCore {
+@@ -2106,11 +2107,14 @@ impl WgpuRendererCore {
          reach: Bounds<ScaledPixels>,
          instance_offset: &mut u64,
      ) -> Result<wgpu::TextureView> {
@@ -742,7 +725,7 @@ index 87ef7e8..ac4d0cc 100644
                  direction: [0., 1.],
                  radius: sigma,
                  level: 0,
-@@ -2145,21 +2150,46 @@ impl WgpuRendererCore {
+@@ -2145,21 +2149,46 @@ impl WgpuRendererCore {
          clip: Option<Bounds<ScaledPixels>>,
          reach: Bounds<ScaledPixels>,
          instance_offset: &mut u64,
@@ -793,7 +776,7 @@ index 87ef7e8..ac4d0cc 100644
          self.fullscreen_pass(
              encoder,
              "gaussian_across",
-@@ -2169,12 +2199,12 @@ impl WgpuRendererCore {
+@@ -2169,12 +2198,12 @@ impl WgpuRendererCore {
              &across,
              within,
          );
@@ -809,7 +792,7 @@ index 87ef7e8..ac4d0cc 100644
      fn pyramid_blur(
          &mut self,
          encoder: &mut wgpu::CommandEncoder,
-@@ -2193,6 +2223,8 @@ impl WgpuRendererCore {
+@@ -2193,6 +2222,8 @@ impl WgpuRendererCore {
                  label,
                  instance_offset,
                  &BlurParams {
@@ -818,7 +801,7 @@ index 87ef7e8..ac4d0cc 100644
                      direction,
                      radius,
                      level: level as u32,
-@@ -2205,11 +2237,8 @@ impl WgpuRendererCore {
+@@ -2205,11 +2236,8 @@ impl WgpuRendererCore {
              .collect::<Result<Vec<_>>>()?;
          let across = params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?;
          let along = params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?;
@@ -832,7 +815,7 @@ index 87ef7e8..ac4d0cc 100644
              .collect();
          let spread = self.filter_view(FilterTarget::Spread(deepest));
          let resources = self.resources();
-@@ -2225,15 +2254,11 @@ impl WgpuRendererCore {
+@@ -2225,15 +2253,11 @@ impl WgpuRendererCore {
          };
  
          for level in 1..=deepest {
@@ -849,7 +832,7 @@ index 87ef7e8..ac4d0cc 100644
                  &levels[level],
                  &reads[level - 1],
                  within(level, pyramid.down_margin(level)),
-@@ -2257,7 +2282,8 @@ impl WgpuRendererCore {
+@@ -2257,7 +2281,8 @@ impl WgpuRendererCore {
              &along,
              within(deepest, pyramid.along_margin()),
          );
@@ -859,7 +842,7 @@ index 87ef7e8..ac4d0cc 100644
              self.fullscreen_pass(
                  encoder,
                  "pyramid_up",
-@@ -2268,7 +2294,7 @@ impl WgpuRendererCore {
+@@ -2268,7 +2293,7 @@ impl WgpuRendererCore {
                  within(level, pyramid.up_margin(level)),
              );
          }
@@ -868,7 +851,7 @@ index 87ef7e8..ac4d0cc 100644
      }
  
      /// Blurs a backdrop's source with a [`SoftBlur`] and returns its deepest level, which the soft
-@@ -2288,6 +2314,8 @@ impl WgpuRendererCore {
+@@ -2288,6 +2313,8 @@ impl WgpuRendererCore {
                  label,
                  instance_offset,
                  &BlurParams {
@@ -877,7 +860,7 @@ index 87ef7e8..ac4d0cc 100644
                      direction,
                      radius,
                      level: level as u32,
-@@ -2423,6 +2451,14 @@ impl WgpuRendererCore {
+@@ -2423,6 +2450,14 @@ impl WgpuRendererCore {
      /// The view of one filter target, created at the surface's size (shrunk for a blur level) if
      /// no frame has drawn through it since it was last released.
      fn filter_view(&mut self, target: FilterTarget) -> wgpu::TextureView {
@@ -892,7 +875,7 @@ index 87ef7e8..ac4d0cc 100644
          let format = self.target_format;
          let usage = match (target, self.software) {
              // A software adapter copies the frame into the window; see `software`.
-@@ -2449,10 +2485,7 @@ impl WgpuRendererCore {
+@@ -2449,10 +2484,7 @@ impl WgpuRendererCore {
              }
              _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
          };
@@ -904,15 +887,7 @@ index 87ef7e8..ac4d0cc 100644
          let now = self.frame_time;
          let resources = self.resources_mut();
          let device = &resources.device;
-@@ -2488,6 +2521,7 @@ impl WgpuRenderer {
-         }
-         self.surface_config.width = clamped_width.max(1);
-         self.surface_config.height = clamped_height.max(1);
-+        tune_frame_latency(&mut self.surface_config);
-         self.discard_held_frame();
- 
-         let Some(core) = self.core_mut() else {
-@@ -3658,7 +3692,7 @@ impl WgpuRendererCore {
+@@ -3658,7 +3690,7 @@ impl WgpuRendererCore {
          let (blurred, composite) = match (folded, layer.filter.blurs()) {
              (Some(sigma), _) => {
                  mask.pad = sigma;
@@ -921,7 +896,7 @@ index 87ef7e8..ac4d0cc 100644
                      encoder,
                      &source,
                      sigma,
-@@ -3666,6 +3700,8 @@ impl WgpuRendererCore {
+@@ -3666,6 +3698,8 @@ impl WgpuRendererCore {
                      reach,
                      instance_offset,
                  )?;
@@ -930,7 +905,7 @@ index 87ef7e8..ac4d0cc 100644
                  (across, Composite::Blurred)
              }
              (None, true) => (
-@@ -3730,11 +3766,11 @@ impl WgpuRendererCore {
+@@ -3730,11 +3764,11 @@ impl WgpuRendererCore {
          key: Vec<u8>,
          region: [u32; 4],
      ) {
@@ -944,7 +919,7 @@ index 87ef7e8..ac4d0cc 100644
          else {
              return;
          };
-@@ -3763,8 +3799,8 @@ impl WgpuRendererCore {
+@@ -3763,8 +3797,8 @@ impl WgpuRendererCore {
                  texture: &source,
                  mip_level: 0,
                  origin: wgpu::Origin3d {
@@ -955,7 +930,7 @@ index 87ef7e8..ac4d0cc 100644
                      z: 0,
                  },
                  aspect: wgpu::TextureAspect::All,
-@@ -3957,6 +3993,24 @@ impl WgpuRendererCore {
+@@ -3957,6 +3991,24 @@ impl WgpuRendererCore {
          lifted.clear();
          lift_of.clear();
          lift_of.resize(scene.effects.len(), NOT_LIFTED);
@@ -980,7 +955,7 @@ index 87ef7e8..ac4d0cc 100644
          // The group each layer belongs to, borrowed from `lift_of` until the groups are known.
          for (index, group) in groups.iter().enumerate() {
              for member in group {
-@@ -4060,7 +4114,7 @@ impl WgpuRendererCore {
+@@ -4060,7 +4112,7 @@ impl WgpuRendererCore {
                          })
                      })
              };
@@ -989,7 +964,7 @@ index 87ef7e8..ac4d0cc 100644
                  continue;
              };
              contents[slot].push(content);
-@@ -4195,6 +4249,8 @@ impl WgpuRendererCore {
+@@ -4195,6 +4247,8 @@ impl WgpuRendererCore {
                      "gaussian_across_bind_group",
                      instance_offset,
                      &BlurParams {
@@ -998,7 +973,7 @@ index 87ef7e8..ac4d0cc 100644
                          direction: [1., 0.],
                          radius: sigma,
                          level: 0,
-@@ -4208,6 +4264,8 @@ impl WgpuRendererCore {
+@@ -4208,6 +4262,8 @@ impl WgpuRendererCore {
                          "gaussian_down_bind_group",
                          instance_offset,
                          &BlurParams {
@@ -1007,7 +982,7 @@ index 87ef7e8..ac4d0cc 100644
                              direction: [0., 1.],
                              radius: sigma,
                              level: 0,
-@@ -4333,6 +4391,8 @@ impl WgpuRendererCore {
+@@ -4333,6 +4389,8 @@ impl WgpuRendererCore {
                      label,
                      instance_offset,
                      &BlurParams {
@@ -1016,7 +991,7 @@ index 87ef7e8..ac4d0cc 100644
                          direction,
                          radius,
                          level: level as u32,
-@@ -4517,23 +4577,19 @@ impl WgpuRendererCore {
+@@ -4517,23 +4575,19 @@ impl WgpuRendererCore {
              };
              let range = range.clone();
              let blur = self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
@@ -1050,15 +1025,7 @@ index 87ef7e8..ac4d0cc 100644
              let order = scene.backdrops[range.start].order;
              let run = plans.len();
              if !self.resources.backdrop_cache.keys(run) {
-@@ -5558,6 +5614,7 @@ impl WgpuRenderer {
-         if let Some(mode) = config.preferred_present_mode {
-             self.surface_config.present_mode = mode;
-         }
-+        tune_frame_latency(&mut self.surface_config);
- 
-         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
-             RendererState::Ready {
-@@ -5667,14 +5724,8 @@ impl WgpuRenderer {
+@@ -5667,14 +5721,8 @@ impl WgpuRenderer {
              // may need more time to come back (e.g. after suspend/resume).
              std::thread::sleep(std::time::Duration::from_millis(350));
  
@@ -1075,26 +1042,7 @@ index 87ef7e8..ac4d0cc 100644
              *gpu_context.borrow_mut() = Some(new_context);
              surface
          } else {
-@@ -6367,10 +6418,62 @@ fn shrunk(size: (u32, u32), shrink: u32) -> (u32, u32) {
-     (size.0.div_ceil(shrink), size.1.div_ceil(shrink))
- }
- 
-+/// Request one fewer swapchain image on large Linux mailbox surfaces. The
-+/// backend clamps the request to the supported range. Revisit it on resize.
-+fn tune_frame_latency(config: &mut wgpu::SurfaceConfiguration) {
-+    let bytes = u64::from(config.width)
-+        * u64::from(config.height)
-+        * u64::from(config.format.block_copy_size(None).unwrap_or(4));
-+    config.desired_maximum_frame_latency = match cfg!(target_os = "linux")
-+        && config.present_mode == wgpu::PresentMode::Mailbox
-+        && bytes >= LARGE_TARGET_BYTES
-+    {
-+        true => 1,
-+        false => 2,
-+    };
-+}
-+
- fn instance_range(range: Range<usize>) -> Range<u32> {
+@@ -6371,6 +6419,43 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
      range.start as u32..range.end as u32
  }
  
@@ -1138,7 +1086,7 @@ index 87ef7e8..ac4d0cc 100644
  #[cfg(not(target_family = "wasm"))]
  fn create_surface(
      instance: &wgpu::Instance,
-@@ -6762,6 +6865,31 @@ mod tests {
+@@ -6762,6 +6847,31 @@ mod tests {
          scene
      }
  
@@ -1170,7 +1118,7 @@ index 87ef7e8..ac4d0cc 100644
      /// A frame that composites blurred layers from the copies earlier frames kept matches the
      /// frame that drew and blurred them, and a layer whose contents moved is drawn again next to
      /// one still reused.
-@@ -7038,6 +7166,16 @@ mod tests {
+@@ -7038,6 +7148,16 @@ mod tests {
              let mut renderer =
                  WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
              let image = renderer.render_scene_to_image(&scene(coarse), size)?;
@@ -1187,7 +1135,7 @@ index 87ef7e8..ac4d0cc 100644
              let level = renderer
                  .core
                  .backdrop_plans
-@@ -7048,7 +7186,10 @@ mod tests {
+@@ -7048,7 +7168,10 @@ mod tests {
          let (exact, exact_level) = draw(false)?;
          let (coarse, coarse_level) = draw(true)?;
          let shallower = SoftBlur::coarse(SIGMA).context("a wide blur has a coarse form")?;
